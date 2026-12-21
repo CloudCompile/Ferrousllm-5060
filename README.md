@@ -8,6 +8,8 @@ Most AI tools either choke Windows RAM down to `0.00 GB` free when running 25 GB
 - **Verified Intelligence Parity (`46/48` vs `43/48`):** Matches `llama.cpp b13548` on **80/80** exact tokenizer parity, **4/4** Top-1 logit agreement, **12/12** live-executed Python coding tests, and up to **1,302 consecutive identical characters**.
 - **Fast Out-of-the-Box & Zero Windows RAM Choking:** Beats `Ollama v0.40.14` by **`1.7×–2.8×`** and default/auto-fit `llama.cpp` by **`2.3×–3.3×`**. Even against manually **47-config peak-tuned `llama.cpp b13548`**, FerrousLLM wins cold starts (`1.14×–2.47×`), 30B–35B diverse TTFT (`1.4×–4.8×`), 25–51 GB multi-turn chat (`+21%–27%`), native cross-drive split streaming (`--ple`), and preserves **`1.0–5.2 GiB` free Windows RAM** where `mmap` drops to `0.00–0.31 GiB`.
 
+![FerrousLLM v0.3.1 Honest V2 Benchmarks, RAM Headroom & Intelligence Parity](benchmarks/benchmark_v2_comparison.png)
+
 ---
 
 ## Honest V2 Apples-to-Apples Benchmarks (4 GB RTX 3050 + 16 GB RAM Laptop)
@@ -51,10 +53,10 @@ Open PowerShell in that folder and run one of these commands:
 ```powershell
 mkdir models
 
-# Recommended #1 — Fast 8B MoE (6.96 GB, ~54 T/s on 4 GB VRAM)
+# Recommended #1 — Fast 8B MoE (6.96 GB, ~34–36 T/s real multi-topic on 4 GB VRAM)
 curl.exe -L --progress-bar -o .\models\LFM2.5-8B-A1B-Q6_K.gguf "https://huggingface.co/LiquidAI/LFM2.5-8B-A1B-GGUF/resolve/main/LFM2.5-8B-A1B-Q6_K.gguf"
 
-# Recommended #2 — 30B MoE 2-bit (11.26 GB, ~42 T/s on 4 GB VRAM)
+# Recommended #2 — 30B MoE 2-bit (11.26 GB, ~25–30 T/s real multi-topic on 4 GB VRAM)
 curl.exe -L --progress-bar -o .\models\Qwen3-30B-A3B-Q2_K.gguf "https://huggingface.co/unsloth/Qwen3-30B-A3B-GGUF/resolve/main/Qwen3-30B-A3B-Q2_K.gguf"
 ```
 
@@ -129,7 +131,7 @@ python scripts/download_hf_gguf.py unsloth/Qwen3-30B-A3B-GGUF Qwen3-30B-A3B-Q2_K
 - `/clear` — start a new conversation (keeps hot experts warm in VRAM!)
 - `/exit` — quit chat
 
-**Run the built-in math & GPU verification suite (9 unit tests):**
+**Run the built-in math, tokenizer, sampler & GPU verification suite (13 unit tests):**
 ```powershell
 cargo test --release -- --nocapture
 ```
@@ -158,10 +160,21 @@ Because FerrousLLM is written **100% from scratch** (not a `llama.cpp` wrapper),
 
 ## Under the Hood: How It Works (Technical Deep Dive)
 
-### Why It Beats `llama.cpp` and `Ollama` on Small GPUs
-Normal inference engines offload **whole layers** onto your GPU (`-ngl` / `-ncmoe`) and map the rest of the file with OS `mmap`. On a 4 GB GPU running a 7 GB–51 GB Mixture-of-Experts (MoE) model, ~70–80% of layers get pushed off the GPU into slow single-channel RAM or disk page faults.
+### Key Improvements in `v0.3.1` & Why Choose FerrousLLM on 4 GB / 16 GB Laptops
+**Real bugs caught & fixed in `v0.3.1` (full audit vs. `llama.cpp b13548`):**
+- **Exact Tokenizer & Chat Templates (`0/20 → 80/80`):** Rewrote pure-Rust 7-branch pre-tokenizers (`Qwen2`, `Llama3`/`Lfm2`, `Qwen35`/`Qwen4`), added `ignore_merges`, BOS deduplication, and exact official `<think>` ON/OFF templates.
+- **100% Deterministic MoE Routing:** Replaced randomized `HashMap` with sorted `BTreeMap` + deterministic tie-breaking.
+- **CPU/GPU `Q8_1` Rounding Parity (`0.00e0–1.44e-6`):** Switched CPU quantizer to `round_ties_even()` matching CUDA `__float2int_rn`.
+- **Fixed `repeat_penalty` & Multi-Turn Chat:** Penalizes each unique history token once (not `penalty^k`), fixed `Qwen4` WDDM VRAM double-clamp & incremental multi-turn KV/GDN chat, and expanded automated regression coverage to **13 passing tests**.
 
-**FerrousLLM uses a custom 3-Tier Per-Expert Memory Engine instead:**
+**5 Major Real-World Advantages Over Tuned `llama.cpp b13548` & `Ollama v0.40.14`:**
+1. **Zero Windows RAM Choking (`1.0–5.2 GiB` Free vs. `0.00–0.31 GiB`):** Unbuffered Direct I/O (`FILE_FLAG_NO_BUFFERING`) strictly bounds RAM and never lets Windows `mmap` fill 100% of physical RAM on 25–51 GB models (and uses **`1.83×` less RAM** on `LFM2.5`).
+2. **Fast Out of the Box:** Beats `llama.cpp`'s own auto `--moe-cache-fit` / `-cmoe` by **`2.3×–3.3×`** without needing 47 manual CLI flags, and beats `Ollama v0.40.14` by **`1.7×–2.8×`** across all supported models.
+3. **Faster Cold Starts, First-Word Latency & Giant-Model Chat:** Wins cold-start decode (**`1.14×–2.47×`**), 30B–35B diverse TTFT (**`1.4×–4.8×`**), 25–51 GB 4-turn chat (**`+21%–27%`**), and 25–51 GB load times (**`3.6×–4.6×`**).
+4. **Native Cross-Drive Split Streaming (`--ple`):** Streams 51 GB `Qwen4`'s 21.8 GB Engram directly off a second drive at **`0 MiB` RAM / `0 MiB` VRAM** (no 27 GB folder copying required).
+5. **Verified Intelligence Parity (`46/48` vs `43/48`):** Matches `llama.cpp` on math, **12/12 live-executed Python coding tests**, logic, and QA in a single `2.55 MB` pure-Rust binary with **0 third-party crates**.
+
+**FerrousLLM's 3-Tier Per-Expert Memory Engine:**
 
 ```
 +-----------------------------------------------------------------------+
@@ -197,9 +210,11 @@ Normal inference engines offload **whole layers** onto your GPU (`-ngl` / `-ncmo
 - **Dense Models:** `Llama`, `Mistral`, `Qwen2`, `Qwen3` (VRAM-resident full CUDA Graphs + hybrid GPU/RAM/Ping-Pong NVMe streaming for 12B–24B dense models).
 
 ### Architecture & Engineering Docs
+- **[BENCHMARKS_V2.md](BENCHMARKS_V2.md)** — **Current V2 Fair Benchmarks**, 47-config `llama.cpp b13548` tuning sweep, fixed Ollama tests, and 48-task Intelligence Parity scorecard
+- **[PROJECT_STATE.md](PROJECT_STATE.md)** — Verified `v0.3.1` engine state, landed fixes, regression tests, and roadmap
 - [DESIGN.md](DESIGN.md) — Engine architecture, memory hierarchy, and hardware roofline analysis
-- [HEAD_TO_HEAD_BENCHMARK.md](HEAD_TO_HEAD_BENCHMARK.md) — Exact comparison vs. `llama.cpp b13363` and `Ollama v0.40.14`
-- [BENCHMARK_REPORT.md](BENCHMARK_REPORT.md) — Full optimization history across all 8 tested models
+- [HEAD_TO_HEAD_BENCHMARK.md](HEAD_TO_HEAD_BENCHMARK.md) — *(Archived v0.3.0)* Earlier comparison vs. `llama.cpp b13363` and `Ollama v0.40.14`
+- [BENCHMARK_REPORT.md](BENCHMARK_REPORT.md) — *(Archived v0.3.0)* Early Wave 7 optimization history across all 8 tested models
 
 ---
 
