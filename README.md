@@ -42,8 +42,8 @@ Tested sequentially on AC power (`100%`), exact same `.gguf` files, `ctx=1024`, 
 
 ### Option A — Fastest Way (No Compiling, Ready in 60 Seconds)
 
-**Step 1 — Download the prebuilt engine (`2.48 MB`):**  
-Go to [**Releases → v0.3.0**](https://github.com/rohitrppatil9188/ferrous-llm/releases/tag/v0.3.0) and download **`ferrous-llm-v0.3.0-win-x64.exe`**. Put it in any folder (for example, `C:\ferrous-llm\`).
+**Step 1 — Download the prebuilt engine (`~2.5 MB`):**  
+Go to [**Releases → v0.3.1**](https://github.com/rohitrppatil9188/ferrous-llm/releases/tag/v0.3.1) and download **`ferrous-llm-v0.3.1-win-x64.exe`**. Put it in any folder (for example, `C:\ferrous-llm\`).
 
 **Step 2 — Download a GGUF model (pick one to start):**  
 Open PowerShell in that folder and run one of these commands:
@@ -62,13 +62,13 @@ curl.exe -L --progress-bar -o .\models\Qwen3-30B-A3B-Q2_K.gguf "https://huggingf
 
 ```powershell
 # 1) Interactive live-streaming chat (recommended!)
-.\ferrous-llm-v0.3.0-win-x64.exe chat --model .\models\LFM2.5-8B-A1B-Q6_K.gguf --ctx 1024 --threads 6
+.\ferrous-llm-v0.3.1-win-x64.exe chat --model .\models\LFM2.5-8B-A1B-Q6_K.gguf --ctx 1024 --threads 6
 
 # 2) Run a single prompt and exit
-.\ferrous-llm-v0.3.0-win-x64.exe run --model .\models\LFM2.5-8B-A1B-Q6_K.gguf --prompt "Explain quantum computing simply." --chat --max-tokens 128 --ctx 1024 --threads 6
+.\ferrous-llm-v0.3.1-win-x64.exe run --model .\models\LFM2.5-8B-A1B-Q6_K.gguf --prompt "Explain quantum computing simply." --chat --max-tokens 128 --ctx 1024 --threads 6
 
 # 3) Benchmark speed & see full VRAM / RAM / SSD telemetry
-.\ferrous-llm-v0.3.0-win-x64.exe bench --model .\models\LFM2.5-8B-A1B-Q6_K.gguf --max-tokens 64 --ctx 1024 --runs 3 --chat --threads 6
+.\ferrous-llm-v0.3.1-win-x64.exe bench --model .\models\LFM2.5-8B-A1B-Q6_K.gguf --max-tokens 64 --ctx 1024 --runs 3 --chat --threads 6
 ```
 
 *(In chat mode, type `/think` to toggle reasoning, `/stats` for speed & cache telemetry, `/clear` to reset chat while keeping experts warm in VRAM, or `/exit` to quit.)*
@@ -82,7 +82,7 @@ curl.exe -L --progress-bar -o .\models\Qwen3-30B-A3B-Q2_K.gguf "https://huggingf
 - Visual Studio C++ Build Tools (MSVC)
 - [NVIDIA CUDA Toolkit](https://developer.nvidia.com/cuda-downloads) (`nvcc` in `CUDA_PATH` or `PATH`)
 
-*(Tip: If you don't have CUDA Toolkit or Rust installed, skip Step 2 below and just drop `ferrous-llm-v0.3.0-win-x64.exe` from [Releases](https://github.com/rohitrppatil9188/ferrous-llm/releases/latest) into the cloned folder!)*
+*(Tip: If you don't have CUDA Toolkit or Rust installed, skip Step 2 below and just drop `ferrous-llm-v0.3.1-win-x64.exe` from [Releases](https://github.com/rohitrppatil9188/ferrous-llm/releases/latest) into the cloned folder!)*
 
 **1. Clone the repository:**
 ```powershell
