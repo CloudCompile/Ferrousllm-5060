@@ -48,7 +48,11 @@ impl Sampler {
         if self.cfg.repeat_penalty > 1.0 && !history.is_empty() {
             let start = history.len().saturating_sub(self.cfg.repeat_last_n);
             let pen = self.cfg.repeat_penalty;
-            for &tok in &history[start..] {
+            // Apply repetition penalty ONCE per unique token in the window (standard llama.cpp/HF behavior!)
+            let mut seen: Vec<u32> = history[start..].to_vec();
+            seen.sort_unstable();
+            seen.dedup();
+            for tok in seen {
                 let idx = tok as usize;
                 if idx < logits.len() {
                     if logits[idx] > 0.0 {

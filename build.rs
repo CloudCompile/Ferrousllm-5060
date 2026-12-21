@@ -120,6 +120,7 @@ fn compile_with_nvrtc(
 }
 
 fn main() {
+    println!("cargo::rustc-check-cfg=cfg(ferrous_no_cuda)");
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
     let kernels_dir = manifest_dir.join("kernels");

@@ -487,12 +487,12 @@ pub fn quantize_f32_to_cpu_q8(x: &[f32], out: &mut Vec<CpuQ8Block>) {
         let mut sum0 = 0i32;
         let mut sum1 = 0i32;
         for i in 0..16 {
-            let q = (xs[i] * id).round().clamp(-127.0, 127.0) as i8;
+            let q = (xs[i] * id).round_ties_even().clamp(-127.0, 127.0) as i8;
             qs[i] = q;
             sum0 += q as i32;
         }
         for i in 16..32 {
-            let q = (xs[i] * id).round().clamp(-127.0, 127.0) as i8;
+            let q = (xs[i] * id).round_ties_even().clamp(-127.0, 127.0) as i8;
             qs[i] = q;
             sum1 += q as i32;
         }

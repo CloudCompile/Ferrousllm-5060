@@ -93,6 +93,8 @@ USAGE:
   ferrous-llm bench   --model <file.gguf> [OPTIONS]
   ferrous-llm profile --model <file.gguf> [OPTIONS]
   ferrous-llm info    --model <file.gguf>
+  ferrous-llm tokenize --model <file.gguf> --prompt <TEXT> [--chat] [--think|--no-think] [--no-bos]
+  ferrous-llm logits  --model <file.gguf> (--tokens <CSV> | --prompt <TEXT>) [OPTIONS]
 
 OPTIONS:
   --model <PATH>        Path to GGUF v2/v3 model file
@@ -124,6 +126,12 @@ struct CliArgs {
     cmd: String,
     model: String,
     prompt: String,
+    system: Option<String>,
+    tokens_csv: Option<String>,
+    prompts_file: Option<String>,
+    multi_turn_file: Option<String>,
+    no_bos: bool,
+    max_batch: usize,
     chat: bool,
     max_tokens: usize,
     ctx: usize,
@@ -162,6 +170,12 @@ fn parse_args() -> Result<CliArgs, String> {
         cmd,
         model: String::new(),
         prompt: "Explain in 3 concise sentences how Mixture-of-Experts language models achieve fast inference.".to_string(),
+        system: None,
+        tokens_csv: None,
+        prompts_file: None,
+        multi_turn_file: None,
+        no_bos: false,
+        max_batch: 0,
         chat: is_chat_cmd,
         max_tokens: if is_chat_cmd { 512 } else { 128 },
         ctx: 2048,
@@ -196,6 +210,12 @@ fn parse_args() -> Result<CliArgs, String> {
         match flag {
             "--model" | "-m" => { cli.model = next(i)?; i += 2; }
             "--prompt" | "-p" => { cli.prompt = next(i)?; i += 2; }
+            "--system" | "-sys" => { cli.system = Some(next(i)?); i += 2; }
+            "--tokens" => { cli.tokens_csv = Some(next(i)?); i += 2; }
+            "--prompts-file" => { cli.prompts_file = Some(next(i)?); i += 2; }
+            "--multi-turn-file" => { cli.multi_turn_file = Some(next(i)?); i += 2; }
+            "--no-bos" => { cli.no_bos = true; i += 1; }
+            "--max-batch" => { cli.max_batch = next(i)?.parse().map_err(|_| "bad --max-batch")?; i += 2; }
             "--chat" => { cli.chat = true; i += 1; }
             "--max-tokens" | "-n" => { cli.max_tokens = next(i)?.parse().map_err(|_| "bad --max-tokens")?; i += 2; }
             "--ctx" | "-c" => { cli.ctx = next(i)?.parse().map_err(|_| "bad --ctx")?; i += 2; }
@@ -255,10 +275,89 @@ fn cmd_info(model_path: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn parse_tokens_csv(csv: &str) -> Result<Vec<u32>, String> {
+    csv.split(',')
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(|s| s.parse::<u32>().map_err(|_| format!("Invalid token id: {s}")))
+        .collect()
+}
+
+fn load_prompt_lines(path: &str) -> Result<Vec<String>, String> {
+    let raw = std::fs::read_to_string(path).map_err(|e| format!("Failed to read {path}: {e}"))?;
+    let lines: Vec<String> = raw
+        .lines()
+        .map(|l| l.trim())
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .map(|l| l.replace("\\n", "\n"))
+        .collect();
+    if lines.is_empty() {
+        return Err(format!("No prompts found in {path}"));
+    }
+    Ok(lines)
+}
+
+fn print_top_logits(logits: &[f32], tokenizer: &Tokenizer, top_n: usize) {
+    let mut max_v = f32::NEG_INFINITY;
+    for &v in logits {
+        if v.is_finite() && v > max_v {
+            max_v = v;
+        }
+    }
+    let mut sum_exp = 0.0f64;
+    for &v in logits {
+        if v.is_finite() {
+            sum_exp += ((v - max_v) as f64).exp();
+        }
+    }
+    let log_z = max_v as f64 + sum_exp.ln();
+    let mut top: Vec<(u32, f32)> = Vec::with_capacity(top_n + 1);
+    for (i, &v) in logits.iter().enumerate() {
+        if !v.is_finite() {
+            continue;
+        }
+        if top.len() < top_n || v > top.last().unwrap().1 {
+            top.push((i as u32, v));
+            top.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
+            if top.len() > top_n {
+                top.truncate(top_n);
+            }
+        }
+    }
+    for (rank, (id, logit)) in top.into_iter().enumerate() {
+        let logp = logit as f64 - log_z;
+        let prob = logp.exp();
+        let raw_tok = tokenizer.vocab.get(id as usize).map(|s| s.as_str()).unwrap_or("");
+        let decoded = String::from_utf8_lossy(&tokenizer.decode_token_bytes(id)).into_owned();
+        println!(
+            "#{:<2} id={:<6} logit={:9.4} logprob={:9.5} prob={:.6} piece={:?} decoded={:?}",
+            rank + 1, id, logit, logp, prob, raw_tok, decoded
+        );
+    }
+}
+
+fn cmd_tokenize(cli: &CliArgs) -> Result<(), String> {
+    let g = GgufFile::open(&cli.model)?;
+    let tok = Tokenizer::from_gguf(&g)?;
+    let formatted = if cli.chat {
+        tok.format_chat_ex(&cli.prompt, cli.system.as_deref(), cli.think)
+    } else {
+        cli.prompt.clone()
+    };
+    let add_bos_ov = if cli.no_bos { Some(false) } else { None };
+    let ids = tok.encode(&formatted, add_bos_ov);
+    let id_str: Vec<String> = ids.iter().map(|x| x.to_string()).collect();
+    println!("[{}]", id_str.join(", "));
+    Ok(())
+}
+
 fn run_main() -> Result<(), String> {
     let cli = parse_args()?;
     if cli.cmd == "info" {
         return cmd_info(&cli.model);
+    }
+    if cli.cmd == "tokenize" {
+        return cmd_tokenize(&cli);
     }
 
     let cuda = Arc::new(CudaContext::new(0)?);
@@ -294,7 +393,7 @@ fn run_main() -> Result<(), String> {
             vram_budget_mb: cli.vram_mb,
             ram_cache_mb: cli.ram_mb,
             cpu_threads: cli.threads,
-            max_batch: (cli.spec_k + 2).max(8),
+            max_batch: if cli.max_batch > 0 { cli.max_batch } else { (cli.spec_k + 2).max(8) },
             force_cpu_only: cli.cpu_only,
             preload: cli.preload,
         };
@@ -307,12 +406,16 @@ fn run_main() -> Result<(), String> {
             Arc::clone(&kernels),
             &t_opts,
         )?;
-        let formatted = if cli.chat {
-            q4.tokenizer.format_chat_ex(&cli.prompt, None, cli.think)
+        let prompt_tokens = if let Some(ref csv) = cli.tokens_csv {
+            parse_tokens_csv(csv)?
         } else {
-            cli.prompt.clone()
+            let formatted = if cli.chat {
+                q4.tokenizer.format_chat_ex(&cli.prompt, cli.system.as_deref(), cli.think)
+            } else {
+                cli.prompt.clone()
+            };
+            q4.tokenizer.encode(&formatted, if cli.no_bos { Some(false) } else { None })
         };
-        let prompt_tokens = q4.tokenizer.encode(&formatted, None);
         let sampler_cfg = SamplerConfig {
             temperature: cli.temp,
             top_k: cli.top_k,
@@ -322,6 +425,20 @@ fn run_main() -> Result<(), String> {
             seed: cli.seed,
         };
         match cli.cmd.as_str() {
+            "logits" => {
+                q4.reset_cache()?;
+                let mut stats = RunStats::default();
+                let max_b = if cli.max_batch > 0 { cli.max_batch } else { 8 };
+                let mut idx = 0usize;
+                while idx < prompt_tokens.len() {
+                    let end = (idx + max_b).min(prompt_tokens.len());
+                    let _ = q4.forward_tokens(&prompt_tokens[idx..end], false, false, true, &mut stats)?;
+                    idx = end;
+                }
+                let logits: Vec<f32> = q4.logits_row_mut(0).to_vec();
+                print_top_logits(&logits, &q4.tokenizer, 10);
+                return Ok(());
+            }
             "run" => {
                 let mut sampler = Sampler::new(sampler_cfg);
                 let mut printer = StreamPrinter::new();
@@ -340,6 +457,103 @@ fn run_main() -> Result<(), String> {
                 return Ok(());
             }
             "bench" => {
+                if let Some(ref pf) = cli.prompts_file {
+                    let prompts = load_prompt_lines(pf)?;
+                    let mut sum_tps = 0.0f64;
+                    let mut sum_steady = 0.0f64;
+                    let mut sum_ttft = 0.0f64;
+                    let mut peak_vram = 0usize;
+                    let mut peak_ram = 0usize;
+                    for (idx, p) in prompts.iter().enumerate() {
+                        let formatted = if cli.chat {
+                            q4.tokenizer.format_chat_ex(p, cli.system.as_deref(), cli.think)
+                        } else {
+                            p.clone()
+                        };
+                        let toks_in = q4.tokenizer.encode(&formatted, if cli.no_bos { Some(false) } else { None });
+                        let mut sampler = Sampler::new(sampler_cfg.clone());
+                        let (toks_out, stats) = q4.generate(&toks_in, cli.max_tokens, &mut sampler, spec_mode, |_, _| {})?;
+                        let dec = q4.tokenizer.decode(&toks_out);
+                        sum_tps += stats.decode_tps();
+                        sum_steady += stats.steady_tps();
+                        sum_ttft += stats.ttft_ms;
+                        peak_vram = peak_vram.max(stats.peak_vram_bytes);
+                        peak_ram = peak_ram.max(stats.peak_ram_bytes);
+                        eprintln!(
+                            "[prompt {}/{}] in={} out={} | TTFT={:.1}ms ({:.1} T/s) | dec={:.2} T/s (steady={:.2}) | VRAM={:.1}% RAM={:.1}% NVMe={:.1}% | peakV={:.0}MiB peakR={:.0}MiB",
+                            idx + 1, prompts.len(), stats.prompt_tokens, toks_out.len(),
+                            stats.ttft_ms, stats.prompt_tps(), stats.decode_tps(), stats.steady_tps(),
+                            stats.vram_hit_rate(), stats.ram_hit_rate(), stats.nvme_miss_rate(),
+                            stats.peak_vram_bytes as f64 / 1048576.0, stats.peak_ram_bytes as f64 / 1048576.0,
+                        );
+                        println!("<<<PROMPT_{}>>>\n{}\n<<<END_PROMPT_{}>>>", idx + 1, dec, idx + 1);
+                    }
+                    let n = prompts.len() as f64;
+                    eprintln!(
+                        "Diverse Multi-Prompt Summary ({} prompts): avg_TTFT={:.1}ms | avg_dec={:.2} T/s | avg_steady={:.2} T/s | peak_VRAM={:.0} MiB | peak_RAM={:.0} MiB",
+                        prompts.len(), sum_ttft / n, sum_tps / n, sum_steady / n,
+                        peak_vram as f64 / 1048576.0, peak_ram as f64 / 1048576.0,
+                    );
+                    return Ok(());
+                }
+                if let Some(ref mf) = cli.multi_turn_file {
+                    let turns = load_prompt_lines(mf)?;
+                    let mut history: Vec<u32> = Vec::new();
+                    let mut sum_tps = 0.0f64;
+                    let mut sum_steady = 0.0f64;
+                    let mut sum_ttft = 0.0f64;
+                    let mut peak_vram = 0usize;
+                    let mut peak_ram = 0usize;
+                    let mut sampler = Sampler::new(sampler_cfg.clone());
+                    for (t_idx, msg) in turns.iter().enumerate() {
+                        let mut reset_kv = t_idx == 0;
+                        let mut formatted = if reset_kv {
+                            q4.tokenizer.format_chat_ex(msg, cli.system.as_deref(), cli.think)
+                        } else {
+                            q4.tokenizer.format_chat_followup_ex(msg, cli.think)
+                        };
+                        let mut toks_in = q4.tokenizer.encode(&formatted, if reset_kv && !cli.no_bos { None } else { Some(false) });
+                        if !reset_kv {
+                            if let Some(&last_h) = history.last() {
+                                if !q4.tokenizer.is_stop(last_h) && q4.kv_pos < history.len() {
+                                    history.pop();
+                                    toks_in.insert(0, last_h);
+                                } else if q4.tokenizer.is_stop(last_h) && toks_in.first() == Some(&last_h) {
+                                    history.pop();
+                                }
+                            }
+                        }
+                        if !reset_kv && q4.kv_pos + toks_in.len() + 16 >= q4.max_seq {
+                            reset_kv = true;
+                            formatted = q4.tokenizer.format_chat_ex(msg, cli.system.as_deref(), cli.think);
+                            toks_in = q4.tokenizer.encode(&formatted, if !cli.no_bos { None } else { Some(false) });
+                        }
+                        let avail_gen = q4.max_seq.saturating_sub((if reset_kv { 0 } else { q4.kv_pos }) + toks_in.len() + 2);
+                        let max_gen = cli.max_tokens.min(avail_gen.max(1));
+                        let (toks_out, stats) = q4.generate_incremental(&toks_in, &mut history, reset_kv, max_gen, &mut sampler, spec_mode, |_, _| {})?;
+                        let dec = q4.tokenizer.decode(&toks_out);
+                        sum_tps += stats.decode_tps();
+                        sum_steady += stats.steady_tps();
+                        sum_ttft += stats.ttft_ms;
+                        peak_vram = peak_vram.max(stats.peak_vram_bytes);
+                        peak_ram = peak_ram.max(stats.peak_ram_bytes);
+                        eprintln!(
+                            "[turn {}/{}] in={} out={} ctx={}/{} | TTFT={:.1}ms ({:.1} T/s) | dec={:.2} T/s (steady={:.2}) | VRAM={:.1}% RAM={:.1}% NVMe={:.1}% | peakV={:.0}MiB peakR={:.0}MiB",
+                            t_idx + 1, turns.len(), stats.prompt_tokens, toks_out.len(), q4.kv_pos, q4.max_seq,
+                            stats.ttft_ms, stats.prompt_tps(), stats.decode_tps(), stats.steady_tps(),
+                            stats.vram_hit_rate(), stats.ram_hit_rate(), stats.nvme_miss_rate(),
+                            stats.peak_vram_bytes as f64 / 1048576.0, stats.peak_ram_bytes as f64 / 1048576.0,
+                        );
+                        println!("<<<TURN_{}>>>\n{}\n<<<END_TURN_{}>>>", t_idx + 1, dec, t_idx + 1);
+                    }
+                    let n = turns.len() as f64;
+                    eprintln!(
+                        "Multi-Turn Summary ({} turns): avg_TTFT={:.1}ms | avg_dec={:.2} T/s | avg_steady={:.2} T/s | peak_VRAM={:.0} MiB | peak_RAM={:.0} MiB",
+                        turns.len(), sum_ttft / n, sum_tps / n, sum_steady / n,
+                        peak_vram as f64 / 1048576.0, peak_ram as f64 / 1048576.0,
+                    );
+                    return Ok(());
+                }
                 let runs = cli.runs.max(1);
                 let mut best_tps = 0.0f64;
                 let mut sum_tps = 0.0f64;
@@ -370,6 +584,8 @@ fn run_main() -> Result<(), String> {
             }
             "chat" => {
                 let mut sampler = Sampler::new(sampler_cfg);
+                let mut history: Vec<u32> = Vec::new();
+                let mut has_turn = false;
                 let mut think_opt = cli.think;
                 let mut last_stats: Option<RunStats> = None;
                 let stdin = io::stdin();
@@ -384,13 +600,15 @@ fn run_main() -> Result<(), String> {
                     if msg.is_empty() { continue; }
                     if matches!(msg, "/exit" | "/quit" | "exit" | "quit") { break; }
                     if msg == "/think" {
-                        let cur = think_opt.unwrap_or(false);
+                        let cur = think_opt.unwrap_or(true);
                         think_opt = Some(!cur);
                         eprintln!("[chat] Thinking: {}", if !cur { "ON" } else { "OFF" });
                         continue;
                     }
                     if msg == "/clear" || msg == "/reset" {
                         q4.reset_cache()?;
+                        history.clear();
+                        has_turn = false;
                         eprintln!("[chat] Context cleared (VRAM/RAM hot-expert caches kept warm!).\n");
                         continue;
                     }
@@ -402,15 +620,42 @@ fn run_main() -> Result<(), String> {
                         }
                         continue;
                     }
-                    let txt = q4.tokenizer.format_chat_ex(msg, None, think_opt);
-                    let toks = q4.tokenizer.encode(&txt, None);
+                    let mut reset_kv = !has_turn;
+                    if has_turn && q4.kv_pos + 64 >= q4.max_seq {
+                        eprintln!("[chat] Context limit reached ({} tok) — resetting conversation KV.", q4.max_seq);
+                        reset_kv = true;
+                    }
+                    let txt = if reset_kv {
+                        q4.tokenizer.format_chat_ex(msg, cli.system.as_deref(), think_opt)
+                    } else {
+                        q4.tokenizer.format_chat_followup_ex(msg, think_opt)
+                    };
+                    let mut toks = q4.tokenizer.encode(&txt, if reset_kv { None } else { Some(false) });
+                    if !reset_kv {
+                        if let Some(&last_h) = history.last() {
+                            if !q4.tokenizer.is_stop(last_h) && q4.kv_pos < history.len() {
+                                history.pop();
+                                toks.insert(0, last_h);
+                            } else if q4.tokenizer.is_stop(last_h) && toks.first() == Some(&last_h) {
+                                history.pop();
+                            }
+                        }
+                    }
+                    if !reset_kv && q4.kv_pos + toks.len() + 16 >= q4.max_seq {
+                        reset_kv = true;
+                        let fresh = q4.tokenizer.format_chat_ex(msg, cli.system.as_deref(), think_opt);
+                        toks = q4.tokenizer.encode(&fresh, None);
+                    }
+                    let avail_gen = q4.max_seq.saturating_sub((if reset_kv { 0 } else { q4.kv_pos }) + toks.len() + 2);
+                    let max_gen = cli.max_tokens.min(avail_gen.max(1));
                     print!("\nAI> ");
                     let _ = io::stdout().flush();
                     let mut printer = StreamPrinter::new();
-                    let (gen_toks, stats) = q4.generate(&toks, cli.max_tokens, &mut sampler, spec_mode, |t, tkr| {
+                    let (gen_toks, stats) = q4.generate_incremental(&toks, &mut history, reset_kv, max_gen, &mut sampler, spec_mode, |t, tkr| {
                         printer.push_token(t, tkr);
                     })?;
                     printer.finish();
+                    has_turn = true;
                     if stats.spec_steps > 0 {
                         let acc_pct = 100.0 * stats.spec_accepted as f64 / stats.spec_drafted.max(1) as f64;
                         let tps_step = (stats.spec_steps + stats.spec_accepted) as f64 / stats.spec_steps as f64;
@@ -456,18 +701,22 @@ fn run_main() -> Result<(), String> {
         vram_budget_mb: cli.vram_mb,
         ram_cache_mb: cli.ram_mb,
         cpu_threads: cli.threads,
-        max_batch: (cli.spec_k + 2).max(16),
+        max_batch: if cli.max_batch > 0 { cli.max_batch } else { (cli.spec_k + 2).max(16) },
         force_cpu_only: cli.cpu_only,
         preload: cli.preload,
     };
     let mut model = LlmModel::load(&cli.model, Arc::clone(&cuda), Arc::clone(&kernels), &t_opts)?;
 
-    let formatted = if cli.chat {
-        model.tokenizer.format_chat_ex(&cli.prompt, None, cli.think)
+    let prompt_tokens = if let Some(ref csv) = cli.tokens_csv {
+        parse_tokens_csv(csv)?
     } else {
-        cli.prompt.clone()
+        let formatted = if cli.chat {
+            model.tokenizer.format_chat_ex(&cli.prompt, cli.system.as_deref(), cli.think)
+        } else {
+            cli.prompt.clone()
+        };
+        model.tokenizer.encode(&formatted, if cli.no_bos { Some(false) } else { None })
     };
-    let prompt_tokens = model.tokenizer.encode(&formatted, None);
 
     let sampler_cfg = SamplerConfig {
         temperature: cli.temp,
@@ -479,6 +728,20 @@ fn run_main() -> Result<(), String> {
     };
 
     match cli.cmd.as_str() {
+        "logits" => {
+            model.reset_cache()?;
+            let mut stats = RunStats::default();
+            let max_b = model.scratch.max_batch;
+            let mut idx = 0usize;
+            while idx < prompt_tokens.len() {
+                let end = (idx + max_b).min(prompt_tokens.len());
+                let _ = model.forward_tokens(&prompt_tokens[idx..end], false, false, &mut stats)?;
+                idx = end;
+            }
+            let logits: Vec<f32> = model.logits_row(0).to_vec();
+            print_top_logits(&logits, &model.tokenizer, 10);
+            Ok(())
+        }
         "chat" => {
             let mut sampler = Sampler::new(sampler_cfg);
             let mut history: Vec<u32> = Vec::new();
@@ -515,7 +778,9 @@ fn run_main() -> Result<(), String> {
                         continue;
                     }
                     "/think" => {
-                        let cur = think_opt.unwrap_or(false);
+                        let default_on = model.tokenizer.has_think_template
+                            || matches!(model.tokenizer.arch.as_str(), "lfm2moe" | "lfm2");
+                        let cur = think_opt.unwrap_or(default_on);
                         think_opt = Some(!cur);
                         eprintln!("[chat] Thinking mode: {}", if !cur { "ON" } else { "OFF" });
                         continue;
@@ -539,23 +804,27 @@ fn run_main() -> Result<(), String> {
                 }
 
                 let turn_text = if reset_kv {
-                    model.tokenizer.format_chat_ex(user_msg, None, think_opt)
+                    model.tokenizer.format_chat_ex(user_msg, cli.system.as_deref(), think_opt)
                 } else {
                     model.tokenizer.format_chat_followup_ex(user_msg, think_opt)
                 };
-                let mut turn_tokens = model.tokenizer.encode(&turn_text, Some(reset_kv));
+                let mut turn_tokens = model.tokenizer.encode(&turn_text, if reset_kv { None } else { Some(false) });
                 // If previous turn hit max_tokens without emitting stop, feed its final un-cached token first
+                // (popping it from `history` so `generate_incremental` does not duplicate it!).
                 if !reset_kv {
                     if let Some(&last_h) = history.last() {
                         if !model.tokenizer.is_stop(last_h) && model.kv.pos < history.len() {
+                            history.pop();
                             turn_tokens.insert(0, last_h);
+                        } else if model.tokenizer.is_stop(last_h) && turn_tokens.first() == Some(&last_h) {
+                            history.pop();
                         }
                     }
                 }
                 if !reset_kv && model.kv.pos + turn_tokens.len() + 16 >= model.kv.max_seq {
                     reset_kv = true;
-                    let fresh_text = model.tokenizer.format_chat_ex(user_msg, None, think_opt);
-                    turn_tokens = model.tokenizer.encode(&fresh_text, Some(true));
+                    let fresh_text = model.tokenizer.format_chat_ex(user_msg, cli.system.as_deref(), think_opt);
+                    turn_tokens = model.tokenizer.encode(&fresh_text, None);
                 }
 
                 let avail_gen = model.kv.max_seq.saturating_sub((if reset_kv { 0 } else { model.kv.pos }) + turn_tokens.len() + 2);
@@ -637,6 +906,121 @@ fn run_main() -> Result<(), String> {
             Ok(())
         }
         "bench" => {
+            if let Some(ref pf) = cli.prompts_file {
+                let prompts = load_prompt_lines(pf)?;
+                let mut sum_tps = 0.0f64;
+                let mut sum_steady = 0.0f64;
+                let mut sum_ttft = 0.0f64;
+                let mut peak_vram = 0usize;
+                let mut peak_ram = 0usize;
+                for (idx, p) in prompts.iter().enumerate() {
+                    let formatted = if cli.chat {
+                        model.tokenizer.format_chat_ex(p, cli.system.as_deref(), cli.think)
+                    } else {
+                        p.clone()
+                    };
+                    let toks_in = model.tokenizer.encode(&formatted, if cli.no_bos { Some(false) } else { None });
+                    let mut sampler = Sampler::new(sampler_cfg.clone());
+                    let (toks_out, stats) = generate(
+                        &mut model,
+                        draft_model.as_mut(),
+                        &toks_in,
+                        cli.max_tokens,
+                        &mut sampler,
+                        spec_mode,
+                        |_, _| {},
+                    )?;
+                    let dec = model.tokenizer.decode(&toks_out);
+                    sum_tps += stats.decode_tps();
+                    sum_steady += stats.steady_tps();
+                    sum_ttft += stats.ttft_ms;
+                    peak_vram = peak_vram.max(stats.peak_vram_bytes);
+                    peak_ram = peak_ram.max(stats.peak_ram_bytes);
+                    eprintln!(
+                        "[prompt {}/{}] in={} out={} | TTFT={:.1}ms ({:.1} T/s) | dec={:.2} T/s (steady={:.2}) | VRAM={:.1}% RAM={:.1}% NVMe={:.1}% | peakV={:.0}MiB peakR={:.0}MiB",
+                        idx + 1, prompts.len(), stats.prompt_tokens, toks_out.len(),
+                        stats.ttft_ms, stats.prompt_tps(), stats.decode_tps(), stats.steady_tps(),
+                        stats.vram_hit_rate(), stats.ram_hit_rate(), stats.nvme_miss_rate(),
+                        stats.peak_vram_bytes as f64 / 1048576.0, stats.peak_ram_bytes as f64 / 1048576.0,
+                    );
+                    println!("<<<PROMPT_{}>>>\n{}\n<<<END_PROMPT_{}>>>", idx + 1, dec, idx + 1);
+                }
+                let n = prompts.len() as f64;
+                eprintln!(
+                    "Diverse Multi-Prompt Summary ({} prompts): avg_TTFT={:.1}ms | avg_dec={:.2} T/s | avg_steady={:.2} T/s | peak_VRAM={:.0} MiB | peak_RAM={:.0} MiB",
+                    prompts.len(), sum_ttft / n, sum_tps / n, sum_steady / n,
+                    peak_vram as f64 / 1048576.0, peak_ram as f64 / 1048576.0,
+                );
+                return Ok(());
+            }
+            if let Some(ref mf) = cli.multi_turn_file {
+                let turns = load_prompt_lines(mf)?;
+                let mut history: Vec<u32> = Vec::new();
+                let mut sum_tps = 0.0f64;
+                let mut sum_steady = 0.0f64;
+                let mut sum_ttft = 0.0f64;
+                let mut peak_vram = 0usize;
+                let mut peak_ram = 0usize;
+                let mut sampler = Sampler::new(sampler_cfg.clone());
+                for (t_idx, msg) in turns.iter().enumerate() {
+                    let mut reset_kv = t_idx == 0;
+                    let mut formatted = if reset_kv {
+                        model.tokenizer.format_chat_ex(msg, cli.system.as_deref(), cli.think)
+                    } else {
+                        model.tokenizer.format_chat_followup_ex(msg, cli.think)
+                    };
+                    let mut toks_in = model.tokenizer.encode(&formatted, if reset_kv && !cli.no_bos { None } else { Some(false) });
+                    if !reset_kv {
+                        if let Some(&last_h) = history.last() {
+                            if !model.tokenizer.is_stop(last_h) && model.kv.pos < history.len() {
+                                history.pop();
+                                toks_in.insert(0, last_h);
+                            } else if model.tokenizer.is_stop(last_h) && toks_in.first() == Some(&last_h) {
+                                history.pop();
+                            }
+                        }
+                    }
+                    if !reset_kv && model.kv.pos + toks_in.len() + 16 >= model.kv.max_seq {
+                        reset_kv = true;
+                        formatted = model.tokenizer.format_chat_ex(msg, cli.system.as_deref(), cli.think);
+                        toks_in = model.tokenizer.encode(&formatted, if !cli.no_bos { None } else { Some(false) });
+                    }
+                    let avail_gen = model.kv.max_seq.saturating_sub((if reset_kv { 0 } else { model.kv.pos }) + toks_in.len() + 2);
+                    let max_gen = cli.max_tokens.min(avail_gen.max(1));
+                    let (toks_out, stats) = generate_incremental(
+                        &mut model,
+                        draft_model.as_mut(),
+                        &toks_in,
+                        &mut history,
+                        reset_kv,
+                        max_gen,
+                        &mut sampler,
+                        spec_mode,
+                        |_, _| {},
+                    )?;
+                    let dec = model.tokenizer.decode(&toks_out);
+                    sum_tps += stats.decode_tps();
+                    sum_steady += stats.steady_tps();
+                    sum_ttft += stats.ttft_ms;
+                    peak_vram = peak_vram.max(stats.peak_vram_bytes);
+                    peak_ram = peak_ram.max(stats.peak_ram_bytes);
+                    eprintln!(
+                        "[turn {}/{}] in={} out={} ctx={}/{} | TTFT={:.1}ms ({:.1} T/s) | dec={:.2} T/s (steady={:.2}) | VRAM={:.1}% RAM={:.1}% NVMe={:.1}% | peakV={:.0}MiB peakR={:.0}MiB",
+                        t_idx + 1, turns.len(), stats.prompt_tokens, toks_out.len(), model.kv.pos, model.kv.max_seq,
+                        stats.ttft_ms, stats.prompt_tps(), stats.decode_tps(), stats.steady_tps(),
+                        stats.vram_hit_rate(), stats.ram_hit_rate(), stats.nvme_miss_rate(),
+                        stats.peak_vram_bytes as f64 / 1048576.0, stats.peak_ram_bytes as f64 / 1048576.0,
+                    );
+                    println!("<<<TURN_{}>>>\n{}\n<<<END_TURN_{}>>>", t_idx + 1, dec, t_idx + 1);
+                }
+                let n = turns.len() as f64;
+                eprintln!(
+                    "Multi-Turn Summary ({} turns): avg_TTFT={:.1}ms | avg_dec={:.2} T/s | avg_steady={:.2} T/s | peak_VRAM={:.0} MiB | peak_RAM={:.0} MiB",
+                    turns.len(), sum_ttft / n, sum_tps / n, sum_steady / n,
+                    peak_vram as f64 / 1048576.0, peak_ram as f64 / 1048576.0,
+                );
+                return Ok(());
+            }
             let runs = cli.runs.max(1);
             let mut best_tps = 0.0f64;
             let mut sum_tps = 0.0f64;

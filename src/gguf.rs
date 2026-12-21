@@ -1,139 +1,221 @@
 use std::collections::HashMap;
-use std::ffi::OsStr;
-use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
-use std::ptr;
 
 use crate::quant::GgmlType;
 
-// Raw Win32 FFI for zero-dependency memory mapping & file size
-#[link(name = "kernel32")]
-unsafe extern "system" {
-    fn CreateFileW(
-        lpFileName: *const u16,
-        dwDesiredAccess: u32,
-        dwShareMode: u32,
-        lpSecurityAttributes: *mut core::ffi::c_void,
-        dwCreationDisposition: u32,
-        dwFlagsAndAttributes: u32,
-        hTemplateFile: *mut core::ffi::c_void,
-    ) -> *mut core::ffi::c_void;
-    fn GetFileSizeEx(hFile: *mut core::ffi::c_void, lpFileSize: *mut i64) -> i32;
-    fn CreateFileMappingW(
-        hFile: *mut core::ffi::c_void,
-        lpFileMappingAttributes: *mut core::ffi::c_void,
-        flProtect: u32,
-        dwMaximumSizeHigh: u32,
-        dwMaximumSizeLow: u32,
-        lpName: *const u16,
-    ) -> *mut core::ffi::c_void;
-    fn MapViewOfFile(
-        hFileMappingObject: *mut core::ffi::c_void,
-        dwDesiredAccess: u32,
-        dwFileOffsetHigh: u32,
-        dwFileOffsetLow: u32,
-        dwNumberOfBytesToMap: usize,
-    ) -> *mut u8;
-    fn UnmapViewOfFile(lpBaseAddress: *const u8) -> i32;
-    fn CloseHandle(hObject: *mut core::ffi::c_void) -> i32;
+// ============================================================================
+// Cross-Platform Zero-Dependency Read-Only Memory Mapping (Windows + Linux)
+// ============================================================================
+#[cfg(windows)]
+mod os_mmap {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use std::path::Path;
+    use std::ptr;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreateFileW(
+            lpFileName: *const u16,
+            dwDesiredAccess: u32,
+            dwShareMode: u32,
+            lpSecurityAttributes: *mut core::ffi::c_void,
+            dwCreationDisposition: u32,
+            dwFlagsAndAttributes: u32,
+            hTemplateFile: *mut core::ffi::c_void,
+        ) -> *mut core::ffi::c_void;
+        fn GetFileSizeEx(hFile: *mut core::ffi::c_void, lpFileSize: *mut i64) -> i32;
+        fn CreateFileMappingW(
+            hFile: *mut core::ffi::c_void,
+            lpFileMappingAttributes: *mut core::ffi::c_void,
+            flProtect: u32,
+            dwMaximumSizeHigh: u32,
+            dwMaximumSizeLow: u32,
+            lpName: *const u16,
+        ) -> *mut core::ffi::c_void;
+        fn MapViewOfFile(
+            hFileMappingObject: *mut core::ffi::c_void,
+            dwDesiredAccess: u32,
+            dwFileOffsetHigh: u32,
+            dwFileOffsetLow: u32,
+            dwNumberOfBytesToMap: usize,
+        ) -> *mut u8;
+        fn UnmapViewOfFile(lpBaseAddress: *const u8) -> i32;
+        fn CloseHandle(hObject: *mut core::ffi::c_void) -> i32;
+    }
+
+    const GENERIC_READ: u32 = 0x8000_0000;
+    const FILE_SHARE_READ: u32 = 0x0000_0001;
+    const OPEN_EXISTING: u32 = 3;
+    const FILE_ATTRIBUTE_NORMAL: u32 = 0x0000_0080;
+    const PAGE_READONLY: u32 = 0x02;
+    const FILE_MAP_READ: u32 = 0x0004;
+    const INVALID_HANDLE_VALUE: *mut core::ffi::c_void = -1isize as *mut core::ffi::c_void;
+
+    pub struct MmapFile {
+        file_handle: *mut core::ffi::c_void,
+        map_handle: *mut core::ffi::c_void,
+        ptr: *const u8,
+        len: usize,
+    }
+
+    unsafe impl Send for MmapFile {}
+    unsafe impl Sync for MmapFile {}
+
+    impl MmapFile {
+        pub fn open(path: &Path) -> Result<Self, String> {
+            let wide: Vec<u16> = OsStr::new(path)
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect();
+            unsafe {
+                let file_handle = CreateFileW(
+                    wide.as_ptr(),
+                    GENERIC_READ,
+                    FILE_SHARE_READ,
+                    ptr::null_mut(),
+                    OPEN_EXISTING,
+                    FILE_ATTRIBUTE_NORMAL,
+                    ptr::null_mut(),
+                );
+                if file_handle == INVALID_HANDLE_VALUE || file_handle.is_null() {
+                    return Err(format!("CreateFileW failed for {:?}", path));
+                }
+                let mut fsize: i64 = 0;
+                if GetFileSizeEx(file_handle, &mut fsize) == 0 || fsize <= 0 {
+                    CloseHandle(file_handle);
+                    return Err(format!("GetFileSizeEx failed or empty file: {:?}", path));
+                }
+                let map_handle = CreateFileMappingW(
+                    file_handle,
+                    ptr::null_mut(),
+                    PAGE_READONLY,
+                    0,
+                    0,
+                    ptr::null(),
+                );
+                if map_handle.is_null() {
+                    CloseHandle(file_handle);
+                    return Err(format!("CreateFileMappingW failed for {:?}", path));
+                }
+                let ptr = MapViewOfFile(map_handle, FILE_MAP_READ, 0, 0, 0);
+                if ptr.is_null() {
+                    CloseHandle(map_handle);
+                    CloseHandle(file_handle);
+                    return Err(format!("MapViewOfFile failed for {:?}", path));
+                }
+                Ok(Self {
+                    file_handle,
+                    map_handle,
+                    ptr,
+                    len: fsize as usize,
+                })
+            }
+        }
+
+        #[inline]
+        pub fn as_slice(&self) -> &[u8] {
+            unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
+        }
+
+        #[inline]
+        pub fn len(&self) -> usize {
+            self.len
+        }
+    }
+
+    impl Drop for MmapFile {
+        fn drop(&mut self) {
+            unsafe {
+                if !self.ptr.is_null() {
+                    UnmapViewOfFile(self.ptr);
+                }
+                if !self.map_handle.is_null() {
+                    CloseHandle(self.map_handle);
+                }
+                if !self.file_handle.is_null() && self.file_handle != INVALID_HANDLE_VALUE {
+                    CloseHandle(self.file_handle);
+                }
+            }
+        }
+    }
 }
 
-const GENERIC_READ: u32 = 0x8000_0000;
-const FILE_SHARE_READ: u32 = 0x0000_0001;
-const OPEN_EXISTING: u32 = 3;
-const FILE_ATTRIBUTE_NORMAL: u32 = 0x0000_0080;
-const PAGE_READONLY: u32 = 0x02;
-const FILE_MAP_READ: u32 = 0x0004;
-const INVALID_HANDLE_VALUE: *mut core::ffi::c_void = -1isize as *mut core::ffi::c_void;
+#[cfg(unix)]
+mod os_mmap {
+    use std::ffi::c_void;
+    use std::fs::File;
+    use std::os::unix::io::AsRawFd;
+    use std::path::Path;
+    use std::ptr;
 
-pub struct MmapFile {
-    file_handle: *mut core::ffi::c_void,
-    map_handle: *mut core::ffi::c_void,
-    ptr: *const u8,
-    len: usize,
-}
+    unsafe extern "C" {
+        fn mmap(
+            addr: *mut c_void,
+            length: usize,
+            prot: i32,
+            flags: i32,
+            fd: i32,
+            offset: i64,
+        ) -> *mut c_void;
+        fn munmap(addr: *mut c_void, length: usize) -> i32;
+    }
 
-// Read-only memory mapping is safe to share across threads.
-unsafe impl Send for MmapFile {}
-unsafe impl Sync for MmapFile {}
+    const PROT_READ: i32 = 1;
+    const MAP_PRIVATE: i32 = 2;
+    const MAP_FAILED: *mut c_void = !0usize as *mut c_void;
 
-impl MmapFile {
-    pub fn open(path: &Path) -> Result<Self, String> {
-        let wide: Vec<u16> = OsStr::new(path)
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect();
-        unsafe {
-            let file_handle = CreateFileW(
-                wide.as_ptr(),
-                GENERIC_READ,
-                FILE_SHARE_READ,
-                ptr::null_mut(),
-                OPEN_EXISTING,
-                FILE_ATTRIBUTE_NORMAL,
-                ptr::null_mut(),
-            );
-            if file_handle == INVALID_HANDLE_VALUE || file_handle.is_null() {
-                return Err(format!("CreateFileW failed for {:?}", path));
+    pub struct MmapFile {
+        _file: File,
+        ptr: *const u8,
+        len: usize,
+    }
+
+    unsafe impl Send for MmapFile {}
+    unsafe impl Sync for MmapFile {}
+
+    impl MmapFile {
+        pub fn open(path: &Path) -> Result<Self, String> {
+            let file = File::open(path).map_err(|e| format!("open failed for {:?}: {e}", path))?;
+            let meta = file.metadata().map_err(|e| format!("metadata failed for {:?}: {e}", path))?;
+            let len = meta.len() as usize;
+            if len == 0 {
+                return Err(format!("Empty file: {:?}", path));
             }
-            let mut fsize: i64 = 0;
-            if GetFileSizeEx(file_handle, &mut fsize) == 0 || fsize <= 0 {
-                CloseHandle(file_handle);
-                return Err(format!("GetFileSizeEx failed or empty file: {:?}", path));
-            }
-            let map_handle = CreateFileMappingW(
-                file_handle,
-                ptr::null_mut(),
-                PAGE_READONLY,
-                0,
-                0,
-                ptr::null(),
-            );
-            if map_handle.is_null() {
-                CloseHandle(file_handle);
-                return Err(format!("CreateFileMappingW failed for {:?}", path));
-            }
-            let ptr = MapViewOfFile(map_handle, FILE_MAP_READ, 0, 0, 0);
-            if ptr.is_null() {
-                CloseHandle(map_handle);
-                CloseHandle(file_handle);
-                return Err(format!("MapViewOfFile failed for {:?}", path));
+            let ptr = unsafe { mmap(ptr::null_mut(), len, PROT_READ, MAP_PRIVATE, file.as_raw_fd(), 0) };
+            if ptr == MAP_FAILED || ptr.is_null() {
+                return Err(format!("mmap failed for {:?} ({len} bytes)", path));
             }
             Ok(Self {
-                file_handle,
-                map_handle,
-                ptr,
-                len: fsize as usize,
+                _file: file,
+                ptr: ptr as *const u8,
+                len,
             })
         }
+
+        #[inline]
+        pub fn as_slice(&self) -> &[u8] {
+            unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
+        }
+
+        #[inline]
+        pub fn len(&self) -> usize {
+            self.len
+        }
     }
 
-    #[inline]
-    pub fn as_slice(&self) -> &[u8] {
-        unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
-    }
-
-    #[inline]
-    pub fn len(&self) -> usize {
-        self.len
-    }
-}
-
-impl Drop for MmapFile {
-    fn drop(&mut self) {
-        unsafe {
-            if !self.ptr.is_null() {
-                UnmapViewOfFile(self.ptr);
-            }
-            if !self.map_handle.is_null() {
-                CloseHandle(self.map_handle);
-            }
-            if !self.file_handle.is_null() && self.file_handle != INVALID_HANDLE_VALUE {
-                CloseHandle(self.file_handle);
+    impl Drop for MmapFile {
+        fn drop(&mut self) {
+            unsafe {
+                if !self.ptr.is_null() {
+                    munmap(self.ptr as *mut c_void, self.len);
+                }
             }
         }
     }
 }
+
+pub use os_mmap::MmapFile;
 
 #[derive(Debug, Clone)]
 pub enum GgufValue {

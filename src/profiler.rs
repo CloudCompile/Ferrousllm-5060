@@ -6,67 +6,107 @@ pub const HW_RAM_BW_GBS: f64 = 14.62;
 pub const HW_PCIE_H2D_GBS: f64 = 7.80;
 pub const HW_NVME_QD8_GBS: f64 = 2.08;
 
-#[repr(C)]
-struct ProcessMemoryCounters {
-    cb: u32,
-    page_fault_count: u32,
-    peak_working_set_size: usize,
-    working_set_size: usize,
-    quota_peak_paged_pool_usage: usize,
-    quota_paged_pool_usage: usize,
-    quota_peak_non_paged_pool_usage: usize,
-    quota_non_paged_pool_usage: usize,
-    pagefile_usage: usize,
-    peak_pagefile_usage: usize,
-}
-
-#[repr(C)]
-struct MemoryStatusEx {
-    dw_length: u32,
-    dw_memory_load: u32,
-    ull_total_phys: u64,
-    ull_avail_phys: u64,
-    ull_total_page_file: u64,
-    ull_avail_page_file: u64,
-    ull_total_virtual: u64,
-    ull_avail_virtual: u64,
-    ull_avail_extended_virtual: u64,
-}
-
-#[link(name = "kernel32")]
-unsafe extern "system" {
-    fn GetCurrentProcess() -> *mut core::ffi::c_void;
-    fn K32GetProcessMemoryInfo(
-        process: *mut core::ffi::c_void,
-        ppsmem_counters: *mut ProcessMemoryCounters,
+#[cfg(windows)]
+mod os_mem {
+    #[repr(C)]
+    struct ProcessMemoryCounters {
         cb: u32,
-    ) -> i32;
-    fn GlobalMemoryStatusEx(lp_buffer: *mut MemoryStatusEx) -> i32;
-}
+        page_fault_count: u32,
+        peak_working_set_size: usize,
+        working_set_size: usize,
+        quota_peak_paged_pool_usage: usize,
+        quota_paged_pool_usage: usize,
+        quota_peak_non_paged_pool_usage: usize,
+        quota_non_paged_pool_usage: usize,
+        pagefile_usage: usize,
+        peak_pagefile_usage: usize,
+    }
 
-pub fn get_process_ram_bytes() -> (usize, usize) {
-    unsafe {
-        let mut pmc = std::mem::zeroed::<ProcessMemoryCounters>();
-        pmc.cb = std::mem::size_of::<ProcessMemoryCounters>() as u32;
-        if K32GetProcessMemoryInfo(GetCurrentProcess(), &mut pmc, pmc.cb) != 0 {
-            (pmc.working_set_size, pmc.peak_working_set_size)
-        } else {
-            (0, 0)
+    #[repr(C)]
+    struct MemoryStatusEx {
+        dw_length: u32,
+        dw_memory_load: u32,
+        ull_total_phys: u64,
+        ull_avail_phys: u64,
+        ull_total_page_file: u64,
+        ull_avail_page_file: u64,
+        ull_total_virtual: u64,
+        ull_avail_virtual: u64,
+        ull_avail_extended_virtual: u64,
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentProcess() -> *mut core::ffi::c_void;
+        fn K32GetProcessMemoryInfo(
+            process: *mut core::ffi::c_void,
+            ppsmem_counters: *mut ProcessMemoryCounters,
+            cb: u32,
+        ) -> i32;
+        fn GlobalMemoryStatusEx(lp_buffer: *mut MemoryStatusEx) -> i32;
+    }
+
+    pub fn get_process_ram_bytes() -> (usize, usize) {
+        unsafe {
+            let mut pmc = std::mem::zeroed::<ProcessMemoryCounters>();
+            pmc.cb = std::mem::size_of::<ProcessMemoryCounters>() as u32;
+            if K32GetProcessMemoryInfo(GetCurrentProcess(), &mut pmc, pmc.cb) != 0 {
+                (pmc.working_set_size, pmc.peak_working_set_size)
+            } else {
+                (0, 0)
+            }
+        }
+    }
+
+    pub fn get_system_ram_bytes() -> (u64, u64) {
+        unsafe {
+            let mut st = std::mem::zeroed::<MemoryStatusEx>();
+            st.dw_length = std::mem::size_of::<MemoryStatusEx>() as u32;
+            if GlobalMemoryStatusEx(&mut st) != 0 {
+                (st.ull_avail_phys, st.ull_total_phys)
+            } else {
+                (4 * 1024 * 1024 * 1024, 16 * 1024 * 1024 * 1024)
+            }
         }
     }
 }
 
-pub fn get_system_ram_bytes() -> (u64, u64) {
-    unsafe {
-        let mut st = std::mem::zeroed::<MemoryStatusEx>();
-        st.dw_length = std::mem::size_of::<MemoryStatusEx>() as u32;
-        if GlobalMemoryStatusEx(&mut st) != 0 {
-            (st.ull_avail_phys, st.ull_total_phys)
+#[cfg(unix)]
+mod os_mem {
+    fn parse_proc_kb(contents: &str, key: &str) -> Option<u64> {
+        for line in contents.lines() {
+            if let Some(rest) = line.strip_prefix(key) {
+                let num = rest.split_whitespace().next()?;
+                return num.parse::<u64>().ok().map(|kb| kb * 1024);
+            }
+        }
+        None
+    }
+
+    pub fn get_process_ram_bytes() -> (usize, usize) {
+        if let Ok(txt) = std::fs::read_to_string("/proc/self/status") {
+            let rss = parse_proc_kb(&txt, "VmRSS:").unwrap_or(0) as usize;
+            let hwm = parse_proc_kb(&txt, "VmHWM:").unwrap_or(rss as u64) as usize;
+            (rss, hwm.max(rss))
+        } else {
+            (0, 0)
+        }
+    }
+
+    pub fn get_system_ram_bytes() -> (u64, u64) {
+        if let Ok(txt) = std::fs::read_to_string("/proc/meminfo") {
+            let total = parse_proc_kb(&txt, "MemTotal:").unwrap_or(16 * 1024 * 1024 * 1024);
+            let avail = parse_proc_kb(&txt, "MemAvailable:")
+                .or_else(|| parse_proc_kb(&txt, "MemFree:"))
+                .unwrap_or(total / 2);
+            (avail, total)
         } else {
             (4 * 1024 * 1024 * 1024, 16 * 1024 * 1024 * 1024)
         }
     }
 }
+
+pub use os_mem::{get_process_ram_bytes, get_system_ram_bytes};
 
 #[derive(Debug, Default, Clone)]
 pub struct RunStats {

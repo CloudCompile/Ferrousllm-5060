@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
@@ -1066,9 +1066,11 @@ impl Qwen4Model {
         };
 
         // Remaining safe VRAM -> Tier 0 Hot-Expert Cache for blk.0..39 (tight 2.46 MiB stride!)
-        // Re-check live free VRAM so desktop/browser WDDM VRAM jitter never triggers cuMemAlloc OOM.
+        // Note: `vram_budget` already reserved 220 MiB WDDM headroom at load start, and
+        // `VramExpertCache::new` gracefully steps down on cuMemAlloc failure; keep a 64 MiB live guard only
+        // so desktop WDDM jitter doesn't collapse Tier-0 slots from ~203 down to ~13!
         let used_vram = cuda.allocated_bytes();
-        let live_free = cuda.mem_info().map(|(f, _)| f.saturating_sub(180 * 1024 * 1024)).unwrap_or(usize::MAX);
+        let live_free = cuda.mem_info().map(|(f, _)| f.saturating_sub(64 * 1024 * 1024)).unwrap_or(usize::MAX);
         let rem_vram = vram_budget.saturating_sub(used_vram).min(live_free);
         let vram_exp_cache = VramExpertCache::new(
             &cuda,
@@ -1649,9 +1651,9 @@ impl Qwen4Model {
         });
     }
 
-    /// Softmax -> top-K -> normalize routing (Qwen4 standard MoE gating!)
-    fn route_softmax_topk(router_vals: &[f32], n_exp: usize, top_k: usize, b_cnt: usize) -> HashMap<usize, Vec<(usize, f32)>> {
-        let mut routes: HashMap<usize, Vec<(usize, f32)>> = HashMap::with_capacity(top_k * b_cnt);
+    /// Softmax -> top-K -> normalize routing (Qwen4 standard MoE gating, deterministic order!)
+    fn route_softmax_topk(router_vals: &[f32], n_exp: usize, top_k: usize, b_cnt: usize) -> BTreeMap<usize, Vec<(usize, f32)>> {
+        let mut routes: BTreeMap<usize, Vec<(usize, f32)>> = BTreeMap::new();
         let mut probs = vec![0.0f32; n_exp];
         let mut sel = vec![(0usize, 0.0f32); n_exp];
         for bi in 0..b_cnt {
@@ -1667,7 +1669,7 @@ impl Qwen4Model {
             for e in 0..n_exp {
                 sel[e] = (e, probs[e] * inv);
             }
-            sel.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
+            sel.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
             let mut wsum = 0.0f32;
             for k in 0..top_k {
                 wsum += sel[k].1;
@@ -2925,17 +2927,40 @@ impl Qwen4Model {
         max_new_tokens: usize,
         sampler: &mut Sampler,
         spec_mode: SpecMode,
+        on_token: impl FnMut(u32, &Tokenizer),
+    ) -> Result<(Vec<u32>, RunStats), String> {
+        let mut history = Vec::new();
+        self.generate_incremental(prompt_tokens, &mut history, true, max_new_tokens, sampler, spec_mode, on_token)
+    }
+
+    /// Incremental multi-turn generation loop for Qwen4-35B-A3B:
+    /// when `reset_kv == false`, preserves GDN recurrent state & Full-Attention KV cache across turns!
+    #[allow(clippy::too_many_arguments)]
+    pub fn generate_incremental(
+        &mut self,
+        prompt_tokens: &[u32],
+        history: &mut Vec<u32>,
+        reset_kv: bool,
+        max_new_tokens: usize,
+        sampler: &mut Sampler,
+        spec_mode: SpecMode,
         mut on_token: impl FnMut(u32, &Tokenizer),
     ) -> Result<(Vec<u32>, RunStats), String> {
         let mut stats = RunStats::default();
         if prompt_tokens.is_empty() {
             return Err("Prompt tokenized to 0 tokens".into());
         }
-        self.reset_cache()?;
-        let mut history: Vec<u32> = Vec::with_capacity(prompt_tokens.len() + max_new_tokens);
+        if reset_kv {
+            self.reset_cache()?;
+            history.clear();
+        }
+        let base_pos = self.kv_pos;
         let greedy_fast = sampler.cfg.temperature <= 1e-6 && sampler.cfg.repeat_penalty <= 1.0001;
         let use_mtp = matches!(spec_mode, SpecMode::Mtp { .. }) && self.mtp.is_some();
         let use_dflash = matches!(spec_mode, SpecMode::DFlash2 { .. }) && self.dflash.is_some();
+
+        // Include prompt tokens in history BEFORE sampling first_tok so repeat_penalty sees prompt tokens consistently!
+        history.extend_from_slice(prompt_tokens);
 
         // 1. Prompt Prefill (in chunks of max_batch, keeping MTP KV synced if enabled!)
         let t_prompt = Instant::now();
@@ -2950,12 +2975,11 @@ impl Qwen4Model {
             let (gpu_arg, _) = self.forward_tokens(chunk, false, greedy_fast && is_last, true, &mut stats)?;
             if use_dflash {
                 if let Some(ref mut df) = self.dflash {
-                    df.inject_target_features(idx, chunk.len())?;
+                    df.inject_target_features(base_pos + idx, chunk.len())?;
                 }
             }
             if use_mtp {
-                // MTP catch-up: pair tok[k] at pos idx+k with h_prev (pending_h for k=0, h_nextn[k-1] for k>0)!
-                // Build shifted h buffer in `scratch.hc_gate [chunk.len(), 8192]` (unused outside HC mix!)
+                // MTP catch-up: pair tok[k] at pos base_pos+idx+k with h_prev (pending_h for k=0, h_nextn[k-1] for k>0)!
                 let stream = self.cuda.compute_stream;
                 self.cuda.d2d_async(self.scratch.hc_gate.ptr, self.scratch.pending_h.ptr, hc_dim_bytes, stream)?;
                 if chunk.len() > 1 {
@@ -2977,14 +3001,14 @@ impl Qwen4Model {
                 // Copy shifted h into scratch.res_hc so hc_gate isn't clobbered during MTP HC mix!
                 self.cuda.d2d_async(self.scratch.res_hc.ptr, self.scratch.hc_gate.ptr, chunk.len() * hc_dim_bytes, stream)?;
                 self.cuda.sync_stream(stream)?;
-                let _ = self.forward_mtp_tokens(chunk, self.scratch.res_hc.ptr, idx, false, &mut stats, false)?;
+                let _ = self.forward_mtp_tokens(chunk, self.scratch.res_hc.ptr, base_pos + idx, false, &mut stats, false)?;
             }
             if is_last {
                 first_tok = if let Some(t) = gpu_arg {
                     t
                 } else {
                     let logits = self.logits_row_mut(0);
-                    sampler.sample(logits, &history)
+                    sampler.sample(logits, history)
                 };
             }
             idx = end;
@@ -2994,8 +3018,12 @@ impl Qwen4Model {
         stats.prompt_time_s = t_p;
         stats.ttft_ms = t_p * 1000.0;
 
-        history.extend_from_slice(prompt_tokens);
         let mut generated: Vec<u32> = Vec::with_capacity(max_new_tokens);
+        if max_new_tokens == 0 {
+            stats.peak_vram_bytes = self.cuda.peak_allocated_bytes();
+            stats.peak_ram_bytes = get_process_ram_bytes().1;
+            return Ok((generated, stats));
+        }
         let mut cur_tok = first_tok;
         generated.push(cur_tok);
         history.push(cur_tok);

@@ -1699,3 +1699,425 @@ fn test_qwen4_fullattn_hd256_q8_0_q5k_and_shexp_vs_fp32_ref() {
         assert!(rel_du < 0.015, "DualGateUp Q8_0 mismatch: rel={rel_du}");
     }
 }
+
+#[test]
+fn test_strict_exact_q8_1_cpu_vs_gpu_parity() {
+    use crate::quant::vec_dot_quant_multi_dispatched;
+
+    let cuda = Arc::new(CudaContext::new(0).expect("CUDA init failed"));
+    let kernels = Arc::new(GpuKernels::load(&cuda).expect("PTX load failed"));
+    let stream = cuda.compute_stream;
+    let has_vnni = detect_avx512_vnni();
+
+    let n = 64usize;
+    let k = 768usize; // 3 super-blocks (matches Qwen3-30B-A3B expert_ffn_dim=768!)
+    let batch = 9usize; // exercises B=1, B=4, and B=9 (non-const >8 multi path + CUDA grid_y=2)!
+    let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+
+    let x_f32: Vec<f32> = (0..batch * k).map(|_| pseudo_rng(&mut seed) * 2.0).collect();
+    let d_x = GpuBuf::from_f32(&cuda, &x_f32).unwrap();
+    let nb8 = k / 32;
+    let d_xq8 = GpuBuf::alloc(&cuda, batch * nb8 * 40).unwrap();
+    kernels.quantize_q8_1(&cuda, d_x.ptr, d_xq8.ptr, k as i32, batch as i32, stream).unwrap();
+    cuda.sync_stream(stream).unwrap();
+
+    // Read back exact GPU block_q8_1 bytes -> convert to CpuQ8Block & exact FP32 dequantized X_q8
+    let mut raw_q8 = vec![0u8; batch * nb8 * 40];
+    cuda.d2h(&mut raw_q8, d_xq8.ptr).unwrap();
+    let mut cpu_q8: Vec<Vec<CpuQ8Block>> = vec![Vec::with_capacity(nb8); batch];
+    let mut x_q8_deq: Vec<Vec<f32>> = vec![vec![0.0f32; k]; batch];
+    for bi in 0..batch {
+        for b in 0..nb8 {
+            let off = (bi * nb8 + b) * 40;
+            let d = f32::from_le_bytes(raw_q8[off..off + 4].try_into().unwrap());
+            let s = f32::from_le_bytes(raw_q8[off + 4..off + 8].try_into().unwrap());
+            let mut qs = [0i8; 32];
+            let mut sum0 = 0i32;
+            let mut sum1 = 0i32;
+            for j in 0..32 {
+                let q = raw_q8[off + 8 + j] as i8;
+                qs[j] = q;
+                x_q8_deq[bi][b * 32 + j] = d * (q as f32);
+                if j < 16 { sum0 += q as i32; } else { sum1 += q as i32; }
+            }
+            cpu_q8[bi].push(CpuQ8Block { qs, d, s, s0: d * sum0 as f32, s1: d * sum1 as f32 });
+        }
+    }
+
+    let d_y = GpuBuf::alloc(&cuda, batch * n * 4).unwrap();
+    let d_g = GpuBuf::alloc(&cuda, 16 * n * 4).unwrap();
+    let d_u = GpuBuf::alloc(&cuda, 16 * n * 4).unwrap();
+    let d_xres = GpuBuf::alloc(&cuda, batch * n * 4).unwrap();
+    let mut h_ctrl = MappedPinnedBuf::alloc(&cuda, std::mem::size_of::<MoeIndirectCtrl>()).unwrap();
+
+    for ty in [GgmlType::Q2K, GgmlType::Q3K, GgmlType::Q4K, GgmlType::Q5K, GgmlType::Q6K, GgmlType::Q8_0, GgmlType::Q4_0, GgmlType::Q5_0] {
+        let rb = ty.row_bytes(k);
+        let mut w_all = Vec::with_capacity(n * rb);
+        let mut ref_exact = vec![0.0f32; batch * n];
+        let mut deq_w = vec![0.0f32; k];
+        for r in 0..n {
+            let row = make_random_quant_row(ty, k, &mut seed);
+            dequantize_row(ty, &row, &mut deq_w);
+            for bi in 0..batch {
+                ref_exact[bi * n + r] = deq_w.iter().zip(x_q8_deq[bi].iter()).map(|(a, b)| a * b).sum();
+            }
+            w_all.extend_from_slice(&row);
+        }
+        let max_ref = ref_exact.iter().map(|v| v.abs()).fold(1e-4f32, f32::max);
+
+        // 1. CPU VNNI 2-row B=1
+        let mut cpu_2row = vec![0.0f32; n];
+        for r in (0..n).step_by(2) {
+            let (v0, v1) = vec_dot_quant_2row_b1_dispatched(
+                has_vnni,
+                ty,
+                &w_all[r * rb..(r + 1) * rb],
+                &w_all[(r + 1) * rb..(r + 2) * rb],
+                &x_q8_deq[0],
+                &cpu_q8[0],
+            );
+            cpu_2row[r] = v0;
+            cpu_2row[r + 1] = v1;
+        }
+        let err_2row = (0..n).map(|r| (cpu_2row[r] - ref_exact[r]).abs()).fold(0.0f32, f32::max) / max_ref;
+
+        // 2. CPU VNNI multi B=1, B=4, B=9
+        let mut err_multi = [0.0f32; 3];
+        for (idx, &bb) in [1usize, 4, 9].iter().enumerate() {
+            let xf: Vec<&[f32]> = (0..bb).map(|bi| x_q8_deq[bi].as_slice()).collect();
+            let xq: Vec<&[CpuQ8Block]> = (0..bb).map(|bi| cpu_q8[bi].as_slice()).collect();
+            let mut out = vec![0.0f32; bb];
+            let mut me = 0.0f32;
+            for r in 0..n {
+                vec_dot_quant_multi_dispatched(has_vnni, ty, &w_all[r * rb..(r + 1) * rb], &xf, &xq, &mut out);
+                for bi in 0..bb {
+                    me = me.max((out[bi] - ref_exact[bi * n + r]).abs());
+                }
+            }
+            err_multi[idx] = me / max_ref;
+        }
+
+        // 3. GPU gemv B=1, B=4, B=9
+        let mut d_w = GpuBuf::from_bytes(&cuda, &w_all).unwrap();
+        let mut err_gpu = [0.0f32; 3];
+        for (idx, &bb) in [1usize, 4, 9].iter().enumerate() {
+            kernels.gemv(&cuda, ty, d_w.ptr, d_x.ptr, d_xq8.ptr, d_y.ptr, 0, n as i32, k as i32, bb as i32, false, stream).unwrap();
+            cuda.sync_stream(stream).unwrap();
+            let mut got = vec![0.0f32; bb * n];
+            cuda.d2h(unsafe { std::slice::from_raw_parts_mut(got.as_mut_ptr() as *mut u8, got.len() * 4) }, d_y.ptr).unwrap();
+            let mut me = 0.0f32;
+            for i in 0..bb * n {
+                me = me.max((got[i] - ref_exact[i]).abs());
+            }
+            err_gpu[idx] = me / max_ref;
+        }
+
+        // 4. GPU moe_batch_gate_up, moe_batch_down_add, moe_indirect_gate_up, moe_indirect_down_add
+        let mut err_moe_gu: Option<f32> = None;
+        let mut err_moe_dn: Option<f32> = None;
+        let mut err_ind_gu: Option<f32> = None;
+        let mut err_ind_dn: Option<f32> = None;
+        if matches!(ty, GgmlType::Q2K | GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K | GgmlType::Q8_0) {
+            let mut gu = MoeGateUpArgs16 { gate: [0; 16], up: [0; 16], tok_bi: [0; 16], n_jobs: 4, _pad: 0 };
+            for j in 0..4 {
+                gu.gate[j] = d_w.ptr;
+                gu.up[j] = d_w.ptr;
+                gu.tok_bi[j] = j as i32;
+            }
+            kernels.moe_batch_gate_up(&cuda, ty, gu, d_xq8.ptr, d_g.ptr, d_u.ptr, n as i32, k as i32, stream).unwrap();
+            cuda.sync_stream(stream).unwrap();
+            let mut got_g = vec![0.0f32; 4 * n];
+            let mut got_u = vec![0.0f32; 4 * n];
+            cuda.d2h(unsafe { std::slice::from_raw_parts_mut(got_g.as_mut_ptr() as *mut u8, got_g.len() * 4) }, d_g.ptr).unwrap();
+            cuda.d2h(unsafe { std::slice::from_raw_parts_mut(got_u.as_mut_ptr() as *mut u8, got_u.len() * 4) }, d_u.ptr).unwrap();
+            let mut e_gu = 0.0f32;
+            for i in 0..4 * n {
+                e_gu = e_gu.max((got_g[i] - ref_exact[i]).abs()).max((got_u[i] - ref_exact[i]).abs());
+            }
+            err_moe_gu = Some(e_gu / max_ref);
+
+            let mut ctrl = MoeIndirectCtrl { gate: [0; 16], up: [0; 16], down: [0; 16], weight: [0.0; 16], tok_bi: [0; 16], n_jobs: 4, batch_b: 4 };
+            for j in 0..4 {
+                ctrl.gate[j] = d_w.ptr; ctrl.up[j] = d_w.ptr; ctrl.down[j] = d_w.ptr;
+                ctrl.weight[j] = 1.0; ctrl.tok_bi[j] = j as i32;
+            }
+            unsafe { std::ptr::write_volatile(h_ctrl.ptr as *mut MoeIndirectCtrl, ctrl); }
+            std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+            kernels.moe_indirect_gate_up(&cuda, ty, h_ctrl.dev_ptr, d_xq8.ptr, d_g.ptr, d_u.ptr, n as i32, k as i32, 4, stream).unwrap();
+            cuda.sync_stream(stream).unwrap();
+            cuda.d2h(unsafe { std::slice::from_raw_parts_mut(got_g.as_mut_ptr() as *mut u8, got_g.len() * 4) }, d_g.ptr).unwrap();
+            let mut e_igu = 0.0f32;
+            for i in 0..4 * n {
+                e_igu = e_igu.max((got_g[i] - ref_exact[i]).abs());
+            }
+            err_ind_gu = Some(e_igu / max_ref);
+        }
+        if matches!(ty, GgmlType::Q2K | GgmlType::Q3K | GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K | GgmlType::Q8_0) {
+            let mut dn = MoeDownArgs16 { down: [0; 16], weight: [0.0; 16], tok_bi: [0; 16], n_jobs: 4, batch_b: 4 };
+            for j in 0..4 {
+                dn.down[j] = d_w.ptr; dn.weight[j] = 0.5; dn.tok_bi[j] = j as i32;
+            }
+            kernels.vec_zero(&cuda, d_xres.ptr, (4 * n) as i32, stream).unwrap();
+            kernels.moe_batch_down_add(&cuda, ty, dn, d_xq8.ptr, d_xres.ptr, n as i32, k as i32, stream).unwrap();
+            cuda.sync_stream(stream).unwrap();
+            let mut got = vec![0.0f32; 4 * n];
+            cuda.d2h(unsafe { std::slice::from_raw_parts_mut(got.as_mut_ptr() as *mut u8, got.len() * 4) }, d_xres.ptr).unwrap();
+            let mut e_dn = 0.0f32;
+            for i in 0..4 * n {
+                e_dn = e_dn.max((got[i] - 0.5 * ref_exact[i]).abs());
+            }
+            err_moe_dn = Some(e_dn / max_ref);
+
+            let mut ctrl = MoeIndirectCtrl { gate: [0; 16], up: [0; 16], down: [0; 16], weight: [0.0; 16], tok_bi: [0; 16], n_jobs: 4, batch_b: 4 };
+            for j in 0..4 {
+                ctrl.down[j] = d_w.ptr; ctrl.weight[j] = 0.5; ctrl.tok_bi[j] = j as i32;
+            }
+            unsafe { std::ptr::write_volatile(h_ctrl.ptr as *mut MoeIndirectCtrl, ctrl); }
+            std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+            kernels.vec_zero(&cuda, d_xres.ptr, (4 * n) as i32, stream).unwrap();
+            kernels.moe_indirect_down_add(&cuda, ty, h_ctrl.dev_ptr, d_xq8.ptr, d_xres.ptr, n as i32, k as i32, 4, stream).unwrap();
+            cuda.sync_stream(stream).unwrap();
+            cuda.d2h(unsafe { std::slice::from_raw_parts_mut(got.as_mut_ptr() as *mut u8, got.len() * 4) }, d_xres.ptr).unwrap();
+            let mut e_idn = 0.0f32;
+            for i in 0..4 * n {
+                e_idn = e_idn.max((got[i] - 0.5 * ref_exact[i]).abs());
+            }
+            err_ind_dn = Some(e_idn / max_ref);
+        }
+        d_w.free_with(&cuda);
+
+        let fmt_opt = |v: Option<f32>| v.map_or_else(|| "n/a".to_string(), |x| format!("{x:.2e}"));
+        eprintln!(
+            "  [EXACT-Q8 {:5}] 2row={:.2e} multi(1,4,9)=({:.2e},{:.2e},{:.2e}) gpu(1,4,9)=({:.2e},{:.2e},{:.2e}) moe(gu,dn)=({},{}) ind(gu,dn)=({},{})",
+            ty.name(), err_2row, err_multi[0], err_multi[1], err_multi[2],
+            err_gpu[0], err_gpu[1], err_gpu[2],
+            fmt_opt(err_moe_gu), fmt_opt(err_moe_dn), fmt_opt(err_ind_gu), fmt_opt(err_ind_dn)
+        );
+        assert!(err_2row < 1e-4, "{} 2row err={err_2row}", ty.name());
+        assert!(err_multi[0] < 1e-4 && err_multi[1] < 1e-4 && err_multi[2] < 1e-4, "{} multi err={:?}", ty.name(), err_multi);
+        assert!(err_gpu[0] < 1e-4 && err_gpu[1] < 1e-4 && err_gpu[2] < 1e-4, "{} gpu err={:?}", ty.name(), err_gpu);
+        if let Some(e) = err_moe_gu { assert!(e < 1e-4, "{} moe_gu err={e}", ty.name()); }
+        if let Some(e) = err_moe_dn { assert!(e < 1e-4, "{} moe_dn err={e}", ty.name()); }
+        if let Some(e) = err_ind_gu { assert!(e < 1e-4, "{} ind_gu err={e}", ty.name()); }
+        if let Some(e) = err_ind_dn { assert!(e < 1e-4, "{} ind_dn err={e}", ty.name()); }
+    }
+    h_ctrl.free_with(&cuda);
+}
+
+#[test]
+fn test_tokenizer_pretokenize_and_chat_templates() {
+    use crate::tokenizer::{PreTokenizerKind, Tokenizer, pretokenize_with_kind};
+
+    // 1. LFM2 / Llama3 must group 1..3 digits (previously broken: split "17" into "1"+"7"!)
+    assert_eq!(
+        pretokenize_with_kind("What is 17 * 23? 1234567890", PreTokenizerKind::Llama3),
+        vec!["What", " is", " ", "17", " *", " ", "23", "?", " ", "123", "456", "789", "0"]
+    );
+    // 2. Qwen2 / Qwen3 must split every digit individually
+    assert_eq!(
+        pretokenize_with_kind("What is 17 * 23?", PreTokenizerKind::Qwen2),
+        vec!["What", " is", " ", "1", "7", " *", " ", "2", "3", "?"]
+    );
+    // 3. Code, punctuation runs, non-space prefix letters, and trailing newlines
+    assert_eq!(
+        pretokenize_with_kind("def fib(n: int) -> int:\n    return n", PreTokenizerKind::Qwen2),
+        vec!["def", " fib", "(n", ":", " int", ")", " ->", " int", ":\n", "   ", " return", " n"]
+    );
+    assert_eq!(
+        pretokenize_with_kind("Hello... world!!! != >= <= ->", PreTokenizerKind::Qwen2),
+        vec!["Hello", "...", " world", "!!!", " !=", " >=", " <=", " ->"]
+    );
+    assert_eq!(
+        pretokenize_with_kind("foo_bar snake_case\n   \nEnd", PreTokenizerKind::Qwen2),
+        vec!["foo", "_bar", " snake", "_case", "\n   \n", "End"]
+    );
+    // 4. Case-insensitive English contractions
+    assert_eq!(
+        pretokenize_with_kind("I'm don't IT'S THEY'RE", PreTokenizerKind::Qwen2),
+        vec!["I", "'m", " don", "'t", " IT", "'S", " THEY", "'RE"]
+    );
+    // 5. Qwen35/Qwen4 combines Unicode marks with letters
+    assert_eq!(
+        pretokenize_with_kind("cafe\u{0301} 42", PreTokenizerKind::Qwen35),
+        vec!["cafe\u{0301}", " ", "4", "2"]
+    );
+
+    // 6. Real Tokenizer fixture checks: BOS deduplication, ignore_merges, and official chat templates!
+    let base_vocab = vec![
+        "<|startoftext|>".to_string(), // 0 (BOS)
+        "<|im_end|>".to_string(),      // 1 (EOS)
+        "h".to_string(),               // 2
+        "i".to_string(),               // 3
+        "hi".to_string(),              // 4 (present in vocab WITHOUT merge!)
+    ];
+
+    // LFM2: add_bos=true, ignore_merges=true -> "hi" uses id=4 directly; leading <|startoftext|> must NOT double BOS!
+    let lfm = Tokenizer::new_for_test(
+        base_vocab.clone(),
+        vec![],
+        vec![("<|startoftext|>", 0), ("<|im_end|>", 1)],
+        Some(0),
+        1,
+        true,
+        true,
+        PreTokenizerKind::Llama3,
+        "lfm2moe",
+        false,
+    );
+    assert_eq!(lfm.encode("hi", None), vec![0, 4], "LFM2 add_bos + ignore_merges failed");
+    assert_eq!(lfm.encode("<|startoftext|>hi", None), vec![0, 4], "LFM2 BOS deduplication failed");
+    assert_eq!(
+        lfm.format_chat_ex("hi", None, None),
+        "<|startoftext|><|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n"
+    );
+    assert_eq!(
+        lfm.format_chat_ex("hi", Some("Be brief."), None),
+        "<|startoftext|><|im_start|>system\nBe brief.<|im_end|>\n<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n"
+    );
+    assert_eq!(
+        lfm.format_chat_followup_ex("next", None),
+        "<|im_end|>\n<|im_start|>user\nnext<|im_end|>\n<|im_start|>assistant\n"
+    );
+
+    // Qwen3 thinking model: ignore_merges=false -> "hi" without merge stays [2, 3]; no unsolicited system prompt!
+    let q3_think = Tokenizer::new_for_test(
+        base_vocab.clone(),
+        vec![],
+        vec![("<|im_end|>", 1)],
+        None,
+        1,
+        false,
+        false,
+        PreTokenizerKind::Qwen2,
+        "qwen3moe",
+        true,
+    );
+    assert_eq!(q3_think.encode("hi", None), vec![2, 3], "Qwen3 ignore_merges=false must NOT bypass merges");
+    assert_eq!(
+        q3_think.format_chat_ex("hi", None, None),
+        "<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n"
+    );
+    assert_eq!(
+        q3_think.format_chat_ex("hi", None, Some(false)),
+        "<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+    );
+    assert_eq!(
+        q3_think.format_chat_followup_ex("next", Some(false)),
+        "<|im_end|>\n<|im_start|>user\nnext<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+    );
+
+    // Qwen3 non-thinking Instruct-2507: has_think_template=false -> think=Some(false) must NOT inject <think>!
+    let q3_inst = Tokenizer::new_for_test(
+        base_vocab.clone(),
+        vec![],
+        vec![("<|im_end|>", 1)],
+        None,
+        1,
+        false,
+        false,
+        PreTokenizerKind::Qwen2,
+        "qwen3moe",
+        false,
+    );
+    assert_eq!(
+        q3_inst.format_chat_ex("hi", None, Some(false)),
+        "<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n"
+    );
+
+    // Qwen4 official reasoning-effort chat template (both OFF and default/ON + followup)
+    let q4 = Tokenizer::new_for_test(
+        base_vocab,
+        vec![],
+        vec![("<|im_end|>", 1)],
+        None,
+        1,
+        false,
+        true,
+        PreTokenizerKind::Qwen35,
+        "qwen4exp",
+        true,
+    );
+    assert_eq!(
+        q4.format_chat_ex("hi", None, Some(false)),
+        "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n<think></think>"
+    );
+    assert_eq!(
+        q4.format_chat_ex("hi", None, None),
+        "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n<think>"
+    );
+    assert_eq!(
+        q4.format_chat_followup_ex("next", Some(false)),
+        "<|im_end|>\n<|im_start|>user\nnext<|im_end|>\n<|im_start|>assistant\n<think></think>"
+    );
+}
+
+#[test]
+fn test_sampler_unique_repeat_penalty_and_determinism() {
+    use crate::sampler::{Sampler, SamplerConfig};
+
+    // Token 5 appears 8 times in history; repeat_penalty=1.2 must be applied ONCE, not 1.2^8!
+    let cfg = SamplerConfig {
+        temperature: 0.0,
+        top_k: 40,
+        top_p: 0.9,
+        repeat_penalty: 1.2,
+        repeat_last_n: 64,
+        seed: 42,
+    };
+    let mut s = Sampler::new(cfg.clone());
+    let mut logits = vec![-2.0f32, 1.0, 2.0, 3.0, 4.0, 6.0, -3.0];
+    let history = vec![5u32, 5, 5, 5, 5, 5, 5, 5, 6, 6, 6];
+    let pick = s.sample(&mut logits, &history);
+    // Token 5: 6.0 / 1.2 = 5.0 (still > 4.0!). Under the old pen^8 bug it became 6.0 / 4.2998 = 1.395!
+    assert_eq!(pick, 5, "Repeat penalty was applied cumulatively instead of once per unique token!");
+    assert!((logits[5] - 5.0).abs() < 1e-5, "Expected 5.0, got {}", logits[5]);
+    assert!((logits[6] - (-3.6)).abs() < 1e-5, "Negative logit penalty mismatch: {}", logits[6]);
+
+    // Deterministic seeded stochastic sampling
+    let cfg_stoch = SamplerConfig { temperature: 0.8, top_k: 5, top_p: 0.9, repeat_penalty: 1.0, repeat_last_n: 64, seed: 12345 };
+    let mut s1 = Sampler::new(cfg_stoch.clone());
+    let mut s2 = Sampler::new(cfg_stoch);
+    let base = vec![0.1f32, 1.2, 2.5, 2.4, 0.3, -1.0, 2.1, 1.9];
+    for _ in 0..20 {
+        let mut l1 = base.clone();
+        let mut l2 = base.clone();
+        assert_eq!(s1.sample(&mut l1, &[]), s2.sample(&mut l2, &[]));
+    }
+}
+
+#[test]
+fn test_cpu_gpu_q8_1_quantizer_rounding_parity() {
+    let cuda = Arc::new(CudaContext::new(0).expect("CUDA init failed"));
+    let kernels = Arc::new(GpuKernels::load(&cuda).expect("PTX load failed"));
+    let stream = cuda.compute_stream;
+
+    // Deliberately include exact half-integers scaled by 127 (0.5, 1.5, 2.5, -2.5, 127.0)
+    let mut x = vec![0.0f32; 256];
+    for blk in 0..8 {
+        x[blk * 32] = 127.0; // fixes amax = 127.0 -> d = 1.0, id = 1.0!
+        for j in 1..32 {
+            x[blk * 32 + j] = (j as f32 - 15.5) * if blk % 2 == 0 { 1.0 } else { -1.0 };
+        }
+    }
+    let mut cpu_q8 = Vec::new();
+    quantize_f32_to_cpu_q8(&x, &mut cpu_q8);
+
+    let d_x = GpuBuf::from_f32(&cuda, &x).unwrap();
+    let d_q8 = GpuBuf::alloc(&cuda, 8 * 40).unwrap();
+    kernels.quantize_q8_1(&cuda, d_x.ptr, d_q8.ptr, 256, 1, stream).unwrap();
+    cuda.sync_stream(stream).unwrap();
+    let mut raw = vec![0u8; 8 * 40];
+    cuda.d2h(&mut raw, d_q8.ptr).unwrap();
+
+    for blk in 0..8 {
+        let off = blk * 40;
+        let gd = f32::from_le_bytes(raw[off..off + 4].try_into().unwrap());
+        let gs = f32::from_le_bytes(raw[off + 4..off + 8].try_into().unwrap());
+        assert!((cpu_q8[blk].d - gd).abs() < 1e-6);
+        assert!((cpu_q8[blk].s - gs).abs() < 1e-4);
+        for j in 0..32 {
+            let gq = raw[off + 8 + j] as i8;
+            assert_eq!(cpu_q8[blk].qs[j], gq, "Rounding mismatch at blk={blk} j={j} x={}", x[blk * 32 + j]);
+        }
+    }
+}

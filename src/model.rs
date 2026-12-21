@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Instant;
@@ -2764,7 +2764,8 @@ impl LlmModel {
         let stream = self.cuda.compute_stream;
 
         // 1. Top-K Expert Routing & Unique Expert Grouping across all B tokens
-        let mut expert_routes: HashMap<usize, Vec<(usize, f32)>> = HashMap::with_capacity(top_k * b_cnt);
+        // Use BTreeMap so expert iteration, accumulation, and NVMe offset order are 100% deterministic!
+        let mut expert_routes: BTreeMap<usize, Vec<(usize, f32)>> = BTreeMap::new();
         let gating_func = self.cfg.expert_gating_func;
         let is_gpt_oss = self.cfg.arch == ModelArch::GptOss;
         let is_lfm2 = self.cfg.arch == ModelArch::Lfm2Moe;
@@ -2785,7 +2786,7 @@ impl LlmModel {
                         let sb = p + exp_bias.map_or(0.0, |eb| eb[e]);
                         sel_scores[e] = (e, sb);
                     }
-                    sel_scores.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
+                    sel_scores.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
                     let mut wsum = 0.0f32;
                     for k in 0..top_k {
                         wsum += scores[sel_scores[k].0];
@@ -2800,7 +2801,7 @@ impl LlmModel {
                     for e in 0..n_exp {
                         sel_scores[e] = (e, row[e]);
                     }
-                    sel_scores.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
+                    sel_scores.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
                     let max_v = sel_scores[0].1;
                     let mut wsum = 0.0f32;
                     let mut top_w = [0.0f32; 16];
@@ -2827,7 +2828,7 @@ impl LlmModel {
                     for e in 0..n_exp {
                         sel_scores[e] = (e, scores[e] * inv_all);
                     }
-                    sel_scores.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
+                    sel_scores.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
                     let mut wsum = 0.0f32;
                     for k in 0..top_k {
                         wsum += sel_scores[k].1;
