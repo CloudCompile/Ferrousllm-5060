@@ -1,6 +1,8 @@
 #![allow(dead_code)]
 mod cuda;
 mod dflash2;
+#[cfg(unix)]
+mod direct_io_unix;
 mod gguf;
 mod gpu_ops;
 mod model;

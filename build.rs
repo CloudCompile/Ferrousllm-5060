@@ -1,8 +1,10 @@
 use std::env;
+#[cfg(windows)]
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+#[cfg(windows)]
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn LoadLibraryA(lpLibFileName: *const c_char) -> *mut c_void;
@@ -13,6 +15,7 @@ unsafe extern "system" {
 /// Compile `.cu` -> `.ptx` directly via NVIDIA's official NVRTC DLL (zero MSVC STL header dependency!).
 /// Used when `.toolchain/cuda12/bin/nvrtc64_120_0.dll` is present to emit universally compatible
 /// CUDA 12.0 PTX `.version 8.0` (works on 2023+ GeForce 528 through 2026 RTX 50-series drivers!).
+#[cfg(windows)]
 fn compile_with_nvrtc(
     nvrtc_dir: &Path,
     nvrtc_dll: &Path,
@@ -119,6 +122,15 @@ fn compile_with_nvrtc(
     }
 }
 
+/// The local NVRTC toolchain is a Windows DLL; other hosts always go through nvcc.
+#[cfg(not(windows))]
+fn compile_with_nvrtc(_: &Path, _: &Path, _: &Path, _: &Path, _: &str) -> bool {
+    false
+}
+
+const NVCC: &str = if cfg!(windows) { "nvcc.exe" } else { "nvcc" };
+const LIST_SEP: &str = if cfg!(windows) { ";" } else { ":" };
+
 fn main() {
     println!("cargo::rustc-check-cfg=cfg(ferrous_no_cuda)");
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
@@ -153,9 +165,14 @@ fn main() {
     let local_cuda13 = manifest_dir.join(".toolchain").join("cuda13");
     let cuda_root: Option<PathBuf> = if let Some(cp) = explicit_cuda_path {
         let p = PathBuf::from(cp);
-        if p.join("bin").join("nvcc.exe").exists() { Some(p) } else { None }
-    } else if local_cuda13.join("bin").join("nvcc.exe").exists() {
+        if p.join("bin").join(NVCC).exists() { Some(p) } else { None }
+    } else if local_cuda13.join("bin").join(NVCC).exists() {
         Some(local_cuda13)
+    } else if cfg!(not(windows)) {
+        ["/opt/cuda", "/usr/local/cuda"]
+            .iter()
+            .map(PathBuf::from)
+            .find(|p| p.join("bin").join(NVCC).exists())
     } else {
         let std_root = Path::new(r"C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA");
         std_root.exists().then(|| {
@@ -164,7 +181,7 @@ fn main() {
                 .into_iter()
                 .flatten()
                 .filter_map(|e| e.ok().map(|x| x.path()))
-                .filter(|p| p.join("bin").join("nvcc.exe").exists())
+                .filter(|p| p.join("bin").join(NVCC).exists())
                 .collect();
             vers.sort();
             vers.pop()
@@ -172,7 +189,7 @@ fn main() {
     };
     let nvcc = cuda_root
         .as_ref()
-        .map(|r| r.join("bin").join("nvcc.exe"))
+        .map(|r| r.join("bin").join(NVCC))
         .unwrap_or_else(|| PathBuf::from("nvcc"));
 
     // Locate MSVC host compiler & Windows SDK headers for nvcc
@@ -226,7 +243,7 @@ fn main() {
         .map(|p| p.to_string_lossy().into_owned())
         .chain(std::iter::once(old_path))
         .collect::<Vec<_>>()
-        .join(";");
+        .join(LIST_SEP);
 
     let old_inc = env::var("INCLUDE").unwrap_or_default();
     let new_inc = include_entries
@@ -234,7 +251,7 @@ fn main() {
         .map(|p| p.to_string_lossy().into_owned())
         .chain(std::iter::once(old_inc))
         .collect::<Vec<_>>()
-        .join(";");
+        .join(LIST_SEP);
 
     let arch_flag = format!("-arch={cuda_arch}");
 

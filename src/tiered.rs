@@ -1,16 +1,24 @@
 use std::collections::HashMap;
+#[cfg(windows)]
 use std::ffi::OsStr;
+#[cfg(windows)]
 use std::os::windows::ffi::OsStrExt;
+#[cfg(windows)]
 use std::path::Path;
 use std::ptr;
 
 use crate::cuda::{CuDevicePtr, CudaContext, PinnedBuf};
+#[cfg(unix)]
+pub use crate::direct_io_unix::DirectNvmeReader;
+#[cfg(unix)]
+use crate::direct_io_unix::{page_alloc, page_free};
 
 // ============================================================================
 // Tier 2: Async Overlapped Unbuffered Direct I/O NVMe Reader (Win32)
 // Bypasses Windows OS page cache completely (zero RAM bloat on 16 GB laptop!)
 // Supports concurrent QD=1..8 overlapped reads (~1.98-2.08 GB/s measured!)
 // ============================================================================
+#[cfg(windows)]
 #[repr(C)]
 struct Overlapped {
     internal: usize,
@@ -20,6 +28,7 @@ struct Overlapped {
     h_event: *mut core::ffi::c_void,
 }
 
+#[cfg(windows)]
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn CreateFileW(
@@ -68,20 +77,47 @@ unsafe extern "system" {
     fn GetLastError() -> u32;
 }
 
+#[cfg(windows)]
 const GENERIC_READ: u32 = 0x8000_0000;
+#[cfg(windows)]
 const FILE_SHARE_READ: u32 = 0x0000_0001;
+#[cfg(windows)]
 const OPEN_EXISTING: u32 = 3;
+#[cfg(windows)]
 const FILE_FLAG_NO_BUFFERING: u32 = 0x2000_0000;
+#[cfg(windows)]
 const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;
+#[cfg(windows)]
 const INVALID_HANDLE_VALUE: *mut core::ffi::c_void = -1isize as *mut core::ffi::c_void;
+#[cfg(windows)]
 const ERROR_IO_PENDING: u32 = 997;
+#[cfg(windows)]
 const ERROR_HANDLE_EOF: u32 = 38;
+#[cfg(windows)]
 const MEM_COMMIT_RESERVE: u32 = 0x3000;
+#[cfg(windows)]
 const PAGE_READWRITE: u32 = 0x04;
+#[cfg(windows)]
 const MEM_RELEASE: u32 = 0x8000;
+#[cfg(windows)]
 const INFINITE: u32 = 0xFFFF_FFFF;
-const SECTOR_ALIGN: usize = 4096;
+pub(crate) const SECTOR_ALIGN: usize = 4096;
 pub const MAX_QD: usize = 32;
+
+/// Zeroed, page-aligned memory. Returns null on failure.
+#[cfg(windows)]
+fn page_alloc(bytes: usize) -> *mut u8 {
+    unsafe { VirtualAlloc(ptr::null_mut(), bytes, MEM_COMMIT_RESERVE, PAGE_READWRITE) }
+}
+
+/// # Safety
+/// `p` must come from `page_alloc(bytes)` and must not be used afterwards.
+#[cfg(windows)]
+unsafe fn page_free(p: *mut u8, _bytes: usize) {
+    unsafe {
+        VirtualFree(p as *mut core::ffi::c_void, 0, MEM_RELEASE);
+    }
+}
 
 pub struct DirectReadReq<'a> {
     pub file_offset: u64,
@@ -98,6 +134,7 @@ pub struct DirectReadRaw {
     pub exact_len: usize,
 }
 
+#[cfg(windows)]
 pub struct DirectNvmeReader {
     handle: *mut core::ffi::c_void,
     bounce_bufs: [*mut u8; MAX_QD],
@@ -111,8 +148,10 @@ pub struct DirectNvmeReader {
     pub total_bytes_read: u64,
 }
 
+#[cfg(windows)]
 unsafe impl Send for DirectNvmeReader {}
 
+#[cfg(windows)]
 impl DirectNvmeReader {
     pub fn open(path: &Path, max_read_bytes: usize) -> Result<Self, String> {
         let wide: Vec<u16> = OsStr::new(path)
@@ -356,7 +395,9 @@ impl DirectNvmeReader {
         self.total_bytes_read += total_io_bytes;
         Ok(total_io_bytes)
     }
+}
 
+impl DirectNvmeReader {
     /// Stream `nbytes` starting at `file_offset` directly from NVMe (FILE_FLAG_NO_BUFFERING)
     /// into a newly allocated `GpuBuf` in 16 MiB chunks via a single reusable 4K-aligned staging buffer.
     /// Guarantees ZERO Windows OS page-cache / mmap RAM bloat when loading multi-GB models!
@@ -400,6 +441,7 @@ impl DirectNvmeReader {
     }
 }
 
+#[cfg(windows)]
 impl Drop for DirectNvmeReader {
     fn drop(&mut self) {
         unsafe {
@@ -503,9 +545,7 @@ impl RamExpertCache {
         let mut num_slots = max_by_budget.min(total_experts_in_model.max(16));
         let mut total_bytes = num_slots * slab_bytes;
         let slab_mem = loop {
-            let mem = unsafe {
-                VirtualAlloc(ptr::null_mut(), total_bytes, MEM_COMMIT_RESERVE, PAGE_READWRITE)
-            };
+            let mem = page_alloc(total_bytes);
             if !mem.is_null() || num_slots <= 16 {
                 break mem;
             }
@@ -515,7 +555,7 @@ impl RamExpertCache {
         };
         if slab_mem.is_null() {
             return Err(format!(
-                "RamExpertCache VirtualAlloc failed for {:.1} MiB",
+                "RamExpertCache allocation failed for {:.1} MiB",
                 total_bytes as f64 / (1024.0 * 1024.0)
             ));
         }
@@ -867,7 +907,7 @@ impl Drop for RamExpertCache {
     fn drop(&mut self) {
         if !self.slab_mem.is_null() {
             unsafe {
-                VirtualFree(self.slab_mem as *mut core::ffi::c_void, 0, MEM_RELEASE);
+                page_free(self.slab_mem, self.total_bytes);
             }
             self.slab_mem = ptr::null_mut();
         }
@@ -1218,12 +1258,10 @@ impl DenseNvmeArena {
             strides[i] = align_mat(max_mat_bytes[i]);
             total_bytes += strides[i];
         }
-        let mem = unsafe {
-            VirtualAlloc(ptr::null_mut(), total_bytes.max(4096), MEM_COMMIT_RESERVE, PAGE_READWRITE)
-        };
+        let mem = page_alloc(total_bytes.max(4096));
         if mem.is_null() {
             return Err(format!(
-                "DenseNvmeArena VirtualAlloc failed for {:.1} MiB",
+                "DenseNvmeArena allocation failed for {:.1} MiB",
                 total_bytes as f64 / (1024.0 * 1024.0)
             ));
         }
@@ -1289,7 +1327,7 @@ impl Drop for DenseNvmeArena {
     fn drop(&mut self) {
         if !self.mem.is_null() {
             unsafe {
-                VirtualFree(self.mem as *mut core::ffi::c_void, 0, MEM_RELEASE);
+                page_free(self.mem, self.total_bytes.max(4096));
             }
             self.mem = ptr::null_mut();
         }
@@ -1305,9 +1343,9 @@ pub struct AlignedLoadBuf {
 impl AlignedLoadBuf {
     pub fn new(bytes: usize) -> Result<Self, String> {
         let cap = ((bytes + 2 * SECTOR_ALIGN + SECTOR_ALIGN - 1) / SECTOR_ALIGN) * SECTOR_ALIGN;
-        let ptr = unsafe { VirtualAlloc(ptr::null_mut(), cap, MEM_COMMIT_RESERVE, PAGE_READWRITE) };
+        let ptr = page_alloc(cap);
         if ptr.is_null() {
-            return Err(format!("AlignedLoadBuf VirtualAlloc failed ({cap} bytes)"));
+            return Err(format!("AlignedLoadBuf allocation failed ({cap} bytes)"));
         }
         Ok(Self { ptr, cap })
     }
@@ -1317,7 +1355,7 @@ impl Drop for AlignedLoadBuf {
     fn drop(&mut self) {
         if !self.ptr.is_null() {
             unsafe {
-                VirtualFree(self.ptr as *mut core::ffi::c_void, 0, MEM_RELEASE);
+                page_free(self.ptr, self.cap);
             }
             self.ptr = ptr::null_mut();
         }
