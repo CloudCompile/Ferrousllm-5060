@@ -84,6 +84,7 @@ struct Job {
     len: usize,
     /// Bytes the caller actually needs; the sector-rounded tail may legitimately pass EOF.
     required: usize,
+    is_direct: bool,
     wave: Arc<Wave>,
 }
 
@@ -113,8 +114,9 @@ impl Job {
                 Ok(0) => break,
                 Ok(n) => {
                     got += n;
-                    // A partial sector means EOF; continuing would be a misaligned direct read.
-                    if got % SECTOR_ALIGN != 0 {
+                    // Under O_DIRECT, a partial sector means EOF; continuing would be a misaligned direct read.
+                    // In buffered fallback mode, short reads may occur before EOF so keep looping until Ok(0).
+                    if self.is_direct && got % SECTOR_ALIGN != 0 {
                         break;
                     }
                 }
@@ -198,6 +200,7 @@ impl Pool {
 
 pub struct DirectNvmeReader {
     file: Arc<File>,
+    is_direct: bool,
     bounce_bufs: [*mut u8; MAX_QD],
     bounce_cap: usize,
     wave: Arc<Wave>,
@@ -224,19 +227,21 @@ impl DirectNvmeReader {
             .read(true)
             .custom_flags(O_DIRECT)
             .open(path);
-        let file = match direct {
-            Ok(f) => f,
+        let (file, is_direct) = match direct {
+            Ok(f) => (f, O_DIRECT != 0),
             Err(e) if e.kind() == ErrorKind::InvalidInput => {
                 eprintln!(
                     "warning: filesystem has no O_DIRECT support, using the page cache for {path:?}"
                 );
-                File::open(path)
-                    .map_err(|e| format!("DirectNvmeReader open failed for {path:?}: {e}"))?
+                let f = File::open(path)
+                    .map_err(|e| format!("DirectNvmeReader open failed for {path:?}: {e}"))?;
+                (f, false)
             }
             Err(e) => return Err(format!("DirectNvmeReader open failed for {path:?}: {e}")),
         };
         let mut reader = Self {
             file: Arc::new(file),
+            is_direct,
             bounce_bufs: [ptr::null_mut(); MAX_QD],
             bounce_cap: 0,
             wave: Arc::default(),
@@ -295,6 +300,7 @@ impl DirectNvmeReader {
                     dst,
                     len,
                     required: head_skip + exact_len,
+                    is_direct: self.is_direct,
                     wave: self.wave.clone(),
                 }
             })
@@ -376,15 +382,18 @@ impl DirectNvmeReader {
         }
         for (skip, r) in skips.iter_mut().zip(reqs) {
             let (_, head_skip, len) = align_range(r.file_offset, r.exact_len);
-            debug_assert!(
-                r.raw_dst as usize % SECTOR_ALIGN == 0,
-                "raw_dst not 4K aligned"
-            );
-            debug_assert!(
-                len <= r.raw_cap,
-                "aligned_len {len} > raw_cap {}",
-                r.raw_cap
-            );
+            if r.raw_dst.is_null() || (r.raw_dst as usize) % SECTOR_ALIGN != 0 {
+                return Err(format!(
+                    "DirectNvmeReader raw_dst ({:p}) is null or not {SECTOR_ALIGN}-byte aligned",
+                    r.raw_dst
+                ));
+            }
+            if len > r.raw_cap {
+                return Err(format!(
+                    "DirectNvmeReader aligned read ({len} B) exceeds raw_cap ({} B)",
+                    r.raw_cap
+                ));
+            }
             *skip = head_skip as u16;
         }
         self.submit(reqs.iter().map(|r| (r.file_offset, r.exact_len, r.raw_dst)))?;

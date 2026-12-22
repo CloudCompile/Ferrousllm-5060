@@ -1,22 +1,56 @@
 # FerrousLLM
 
-**A custom, from-scratch Rust AI engine built to run huge local LLMs fast on normal low-VRAM laptops (4 GB GPU + 16 GB RAM).**
+**A custom, from-scratch Rust AI engine built to run huge local LLMs fast on normal low-VRAM laptops (4 GB–8 GB GPU) on Windows & Linux.**
 
-Most AI tools either choke Windows RAM down to `0.00 GB` free when running 25 GB–51 GB models on a 4 GB VRAM / 16 GB RAM laptop, or require hunting through dozens of manual tuning flags to avoid crawling at 1–7 T/s. **FerrousLLM** was built completely from scratch in **pure Rust (0 external crates)** + custom NVIDIA CUDA PTX 8.0 kernels to solve that exact problem cleanly out of the box.
+Most AI tools either choke OS RAM down to `0.00 GB` free when running 16 GB–51 GB models on a 4 GB VRAM / 16 GB RAM laptop, or require hunting through dozens of manual tuning flags to avoid crawling at 1–7 T/s. **FerrousLLM** was built completely from scratch in **pure Rust (0 external crates)** + custom NVIDIA CUDA PTX 8.0 kernels to solve that cleanly out of the box.
 
-- **Tiny & Zero Setup:** Compiles to a single **`~2.5 MB` `.exe`** — no Python, no PyTorch, no Ollama, no `llama.cpp`, and no CUDA Toolkit needed to run it.
-- **Verified Intelligence Parity (`46/48` vs `43/48`):** Matches `llama.cpp b13548` on **80/80** exact tokenizer parity, **4/4** Top-1 logit agreement, **12/12** live-executed Python coding tests, and up to **1,302 consecutive identical characters**.
-- **Fast Out-of-the-Box & Zero Windows RAM Choking:** Beats `Ollama v0.40.14` by **`1.7×–2.8×`** and default/auto-fit `llama.cpp` by **`2.3×–3.3×`**. Even against manually **47-config peak-tuned `llama.cpp b13548`**, FerrousLLM wins cold starts (`1.14×–2.47×`), 30B–35B diverse TTFT (`1.4×–4.8×`), 25–51 GB multi-turn chat (`+21%–27%`), native cross-drive split streaming (`--ple`), and preserves **`1.0–5.2 GiB` free Windows RAM** where `mmap` drops to `0.00–0.31 GiB`.
+- **Tiny & Zero Setup:** Compiles to a single **`~3.2 MB` binary** — no Python, no PyTorch, no Ollama, no `llama.cpp`, and no CUDA Toolkit needed to run it.
+- **Now on Windows & Linux x86-64:** Native Direct Unbuffered NVMe I/O on both Windows (`FILE_FLAG_NO_BUFFERING`) and **Linux (`O_DIRECT`**, contributed via [PR #1](https://github.com/rohitrppatil9188/ferrous-llm/pull/1) by `@delandtj`, hitting **`38.8–40.9 T/s`** on 25 GB Qwen3-30B Q6_K on an RTX 4070 Linux laptop — beating Ollama!).
+- **13 Model Architectures & 23 GGUF Quantizations:** Now supports **Gemma 2, Gemma 3, Phi-3 / Phi-4, Qwen 3.5 / 3.8, and DeepSeek-V2 / V3 / Moonlight (MLA + 3-Tier MoE)** alongside Llama, Qwen 2/3/4, LFM2/2.5, and GPT-OSS — plus **all 11 low-VRAM I-quants & legacy quants** (`IQ1_S`, `IQ1_M`, `IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ3_XXS`, `IQ3_S`, `IQ4_XS`, `IQ4_NL`, `Q4_1`, `Q5_1`).
+- **Verified Intelligence & Exact Parity:** Matches `llama.cpp b13548` across **170/170** exact tokenizer tests (10 real GGUFs), **46/48** vs `43/48` on our real math/coding/reasoning exam (**12/12** live-executed Python coding tests), and **19/19** automated GPU/CPU/hardening unit tests.
+- **Fast Out-of-the-Box & Zero RAM Choking:** Beats `Ollama v0.40.14` by **`1.7×–2.8×`** and default/auto-fit `llama.cpp` by **`2.3×–3.3×`**. Even against manually **47-config peak-tuned `llama.cpp b13548`**, FerrousLLM wins cold starts (`1.14×–2.47×`), 30B–35B diverse TTFT (`1.4×–4.8×`), 25–51 GB multi-turn chat (`+21%–27%`), native cross-drive split streaming (`--ple`), and preserves **`1.0–5.2 GiB` free Windows RAM** where `mmap` drops to `0.00–0.31 GiB`.
 
-![FerrousLLM v0.3.1 Honest V2 Benchmarks, RAM Headroom & Intelligence Parity](benchmarks/benchmark_v2_comparison.png)
+![FerrousLLM v0.4.0 Supported Models, 23 Quantizations & Linux Support](benchmarks/v0.4.0_models_and_quants.png)
 
 ---
 
-## Honest V2 Apples-to-Apples Benchmarks (4 GB RTX 3050 + 16 GB RAM Laptop)
+## Supported Model Architectures & Quantizations (`v0.4.0`)
 
-> **V2 Benchmark Update (2026-12-21):** Following sharp community feedback, we replaced our old repeated-prompt / `llama-bench` numbers with strict like-for-like real natural-language prompts (**zero repeated prompts**), aggressively tuned official **`llama.cpp b13548` across 47 configs** (`--moe-cache-mib` + `--moe-cache-cpu-share`), fixed Ollama's Windows `use_mmap=true` & split-GGUF setup, matched `<think>` ON/OFF identically, and verified answer intelligence across all 4 models. Full details, all 47 tuning configs, and reproducible commands live in **[BENCHMARKS_V2.md](BENCHMARKS_V2.md)**.
+Every newly added architecture and quantization in `v0.4.0` was downloaded as a real GGUF, run end-to-end on a 4 GB RTX 3050 / 16 GB RAM laptop, and verified against `llama.cpp b13548` (raw logs archived in [`benchmarks/raw_logs_part3/`](benchmarks/raw_logs_part3/)).
 
-Tested sequentially on AC power (`100%`), exact same `.gguf` files, `ctx=1024`, `temp=0`, `repeat_penalty=1.0`, `6` CPU threads across **Cold Start**, **6 Completely Different Topics (Diverse-6)**, and **4-Turn Chat** (with Turn-4 recall verified `PASS` across every engine):
+### Supported Model Architectures (`13` Architectures)
+
+| Architecture (`general.architecture`) | Model Family | Real GGUF Verified | Parity vs `llama.cpp b13548` | Verified Laptop Speed (`RTX 3050 4 GB`, `ctx=1024`) |
+| :--- | :--- | :--- | :--- | :--- |
+| **`gemma2`** *(New)* | Google Gemma 2 | `gemma-2-2b-it-IQ4_XS` (`1.46 GiB`) | `15/15` SPM tok, **Top-5 `5/5` exact** raw & chat (`391`) | `16.05 T/s`, TTFT `1387 ms`, RAM `208 MiB` |
+| **`gemma3`** *(New)* | Google Gemma 3 | `gemma-3-1b-it-Q4_K_M` (`0.75 GiB`) | `15/15` SPM tok, **Top-5 `5/5` exact** raw (`201/233`), Top-3 chat | **`142.63 T/s`** (steady `143.47`), TTFT **`62.9 ms`**, RAM `211 MiB` |
+| **`phi3`** *(New)* | Microsoft Phi-3 / Phi-4 | `Phi-4-mini-instruct-Q4_K_M` (`2.32 GiB`) | `15/15` o200k tok, **Top-5 `5/5` exact**, **`218/218` chars 100%** | **`59.59 T/s`** (steady `59.75`), TTFT **`91.8 ms`**, RAM `223 MiB` |
+| **`qwen35`** *(New)* | Qwen 3.5 / 3.8 Hybrid-Dense | `Qwen3.5-0.8B-Q4_K_M` (`0.50 GiB`) | `15/15` tok, **`211/211` chars 100%** raw, Top-5 `5/5` chat | **`172.49 T/s`** (steady `180.49`), TTFT **`26.4 ms`**, RAM `741 MiB` |
+| **`deepseek2`** *(New — Absorbed MLA)* | DeepSeek-V3 / R1 / Moonlight | `Moonlight-16B-A3B.Q2_K` (`6.13 GiB`) | `15/15` kimi-k2 tok, Top-4 (1tok), **`130/130` chat chars 100%** | **`14.27 T/s`** (steady `15.29`), 3-tier 16B MoE, RAM `2.85 GiB` |
+| **`deepseek2`** *(New — Unabsorbed MLA)* | DeepSeek-V2 / V2-Lite + YaRN | `DeepSeek-V2-Lite-Chat.Q2_K` (`5.99 GiB`) | `15/15` tok, **Top-5 `5/5` exact** (1tok), solves `17*23=391` | **`11.46 T/s`** (steady `13.07`), 3-tier 16B MoE, RAM `3.51 GiB` |
+| **`qwen4exp`** | Qwen4-35B-A3B (Engram + MTP/DFlash2) | `Qwen4-35B-A3B-UD-Q6_K` (`47.45 GiB`) | `20/20` tok, `11/12` quality exam, native cross-drive `--ple` | **`6.04–6.45 T/s`** cold / **`5.23 T/s`** Div-6 / **`5.40 T/s`** chat |
+| **`qwen3moe`** | Qwen3-MoE (e.g., 30B-A3B) | `Qwen3-30B-A3B` (`Q2_K` & `Q6_K`) | `40/40` tok, `23/24` quality exam | **`25.4–29.6 T/s`** (`Q2_K`) / **`6.61 T/s`** cold (`Q6_K`) |
+| **`lfm2` / `lfm2moe`** | LiquidAI LFM2 / LFM2.5-MoE | `LFM2.5-8B-A1B-Q6_K` (`6.48 GiB`) | `20/20` tok, **`12/12`** quality exam | **`33.6 T/s`** Div-6 / **`36.0 T/s`** chat (`3.87 GiB` RAM) |
+| **`gpt-oss`** | GPT-OSS MoE (MXFP4 + Sinks) | MXFP4 + OAI-SwiGLU + Sinks | Unit-tested + GPU verified | Full 3-tier MoE support |
+| **`llama`, `qwen2`, `qwen3`** | Llama / Mistral / SmolLM / Qwen 2 / 3 | Verified across 12+ GGUFs | Exact tokenizer + CPU/GPU parity | Full CUDA Graphs + hybrid GPU/RAM/NVMe streaming |
+
+### Supported GGUF Quantizations (`23` GGML Formats — CPU Rust + CUDA PTX)
+
+| Category | Formats | Notes |
+| :--- | :--- | :--- |
+| **NEW Ultra-Low-VRAM I-Quants (`9`)** | `IQ1_S`, `IQ1_M`, `IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ3_XXS`, `IQ3_S`, `IQ4_XS`, **`IQ4_NL`** *(+ fused MoE CUDA kernels)* | `12/12` real GGUFs Top-1 verified vs `llama.cpp b13548` (incl. HuggingFace `unsloth/Qwen3-0.6B-UD-IQ1_S` Top-5 `5/5` exact); CPU-vs-GPU Q8_1 err `<= 1.88e-6`. |
+| **NEW Legacy Quants (`2`)** | `Q4_1`, `Q5_1` | Real-GGUF verified (`139/139` & `138/138` chars exact vs `llama.cpp`). |
+| **K-Quants (`5`)** | `Q2_K`, `Q3_K`, `Q4_K` (`Q4_K_M` / `Q4_K_S`), `Q5_K`, `Q6_K` | Hand-tuned 2-row AVX-512 VNNI / AVX2 + fused batched/indirect GPU MoE kernels. |
+| **Standard & Float (`7`)** | `Q4_0`, `Q5_0`, `Q8_0`, `MXFP4`, `F16`, `BF16`, `F32` | Full CPU + CUDA PTX support. |
+
+---
+
+## Honest V2 Apples-to-Apples Benchmarks
+
+![FerrousLLM Honest V2 Benchmarks, RAM Headroom & Intelligence Parity](benchmarks/benchmark_v2_comparison.png)
+
+### Windows Laptop — RTX 3050 (4 GB VRAM) + 16 GB RAM
+Tested sequentially on AC power (`100%`), exact same `.gguf` files, `ctx=1024`, `temp=0`, `repeat_penalty=1.0`, `6` CPU threads across **Cold Start**, **6 Completely Different Topics (Diverse-6)**, and **4-Turn Chat** (full 47-config `llama.cpp` tuning sweep & raw logs in **[BENCHMARKS_V2.md](BENCHMARKS_V2.md)**):
 
 | Model (Same GGUF) | **FerrousLLM** *(Cold / Diverse-6 / 4-Turn)* | **Peak-Tuned `llama.cpp b13548`** *(47-config best)* | **Fair `Ollama v0.40.14`** *(`use_mmap=true`)* | **Quality Exam (`Ferrous` / `llama.cpp`)** | **Min Free OS RAM (`Ferrous` vs `llama.cpp`)** |
 | :--- | :--- | :--- | :--- | :---: | :---: |
@@ -26,195 +60,129 @@ Tested sequentially on AC power (`100%`), exact same `.gguf` files, `ctx=1024`, 
 | **Qwen3-30B-Instruct-2507** (`23.37 GiB`, `Q6_K`) | **`6.61`** / `4.71` / **`4.57 T/s`** *(load **`1.5s`**, Div TTFT **`8.0s`**)* | `5.02` / **`4.79`** / `3.59 T/s` *(load `6.9s`, Div TTFT `12.2s`)* | `3.16` / `2.86` / `2.62 T/s` | **`11/12`** / `10/12` | **`1.11 GiB`** vs **`0.00 GiB`** |
 | **Qwen4-35B-A3B** (`47.45 GiB`, `UD-Q6_K`, `think=OFF`) | **`6.04`** (`6.45` MTP) / **`5.23`** / **`5.40 T/s`** *(load **`3.2s`**, Chat TTFT **`6.9s`**)* | `2.61` / `5.08` / `4.46 T/s` *(load `11.5s`, Chat TTFT `12.1s`)* | N/A *(runner lacks `qwen4` pre-tok)* | **`11/12`** / **`11/12`** | **`1.06 GiB`** vs `0.14 GiB` |
 
-> **Full V2 proof, exact commands, and raw JSON telemetry:** See **[BENCHMARKS_V2.md](BENCHMARKS_V2.md)**, **[PROJECT_STATE.md](PROJECT_STATE.md)**, and **[`benchmarks/raw_logs_v2/`](benchmarks/raw_logs_v2/)**. *(Earlier v0.3.0 repeated-prompt logs are preserved for history in [HEAD_TO_HEAD_BENCHMARK.md](HEAD_TO_HEAD_BENCHMARK.md) and [BENCHMARK_REPORT.md](BENCHMARK_REPORT.md).)*
+### Linux x86-64 Community Benchmark — RTX 4070 Laptop (8 GB VRAM) + 32 GB RAM
+Measured on Arch Linux (Ryzen AI 9 HX 370, btrfs on NVMe, `O_DIRECT`, 4 diverse prompts, `ctx=1024`, `temp=0`, `--max-tokens 128`) in [PR #1](https://github.com/rohitrppatil9188/ferrous-llm/pull/1) by **`@delandtj`**:
+
+| Model (Same GGUF) | **FerrousLLM v0.4.0 (`O_DIRECT`)** | **Ollama 0.40.25 (Cold First Pass)** | **Ollama 0.40.25 (Warm 3rd Pass)** |
+| :--- | :--- | :--- | :--- |
+| **Qwen3-30B-Instruct-2507 `Q6_K`** (`23.37 GiB`) | **`38.8 T/s`** avg (**`40.9 T/s`** steady, TTFT `570 ms`, `0.0%` NVMe) | `19.3 T/s` avg (`8.2–28.9`) | `37.0 T/s` avg (faster warm prompt eval) |
+| **LFM2.5-8B-A1B `Q6_K`** (`6.48 GiB`, VRAM-resident) | **`110.2 T/s`** single run / **`123.4 T/s`** bench avg (TTFT `51 ms`) | — | — |
 
 ---
 
 ## System Requirements
 
-- **OS:** Windows 10 or Windows 11 (64-bit, Intel or AMD x86-64 CPU).
+- **OS:** **Windows 10/11 (64-bit x86-64)** OR **Linux (64-bit x86-64)** with NVIDIA driver (`libcuda.so` / `nvcuda.dll`).
 - **GPU:** Any NVIDIA **GTX 16xx, RTX 20xx, RTX 30xx, RTX 40xx, or RTX 50xx** laptop or desktop GPU.
-- **NVIDIA Driver:** Any standard Windows NVIDIA driver from **2023 onward (GeForce 528+ / CUDA 12.0+)** — the prebuilt `.exe` embeds portable **PTX 8.0 (`sm_75`)** kernels, so it runs on older 2023/2024 laptops *and* auto-JITs natively onto newer RTX 40xx/50xx cards. *(No CUDA Toolkit needed to run the `.exe`.)*
-- **RAM:** 8 GB–128 GB (automatically scales to your real free VRAM & RAM while always keeping `>= 1.5–2 GB` free for Windows).
-- *(Not supported yet: CPU-only PCs without an NVIDIA GPU, AMD/Intel GPUs, Mac / Apple Silicon, Linux, or Windows on ARM.)*
+- **NVIDIA Driver:** Standard driver from **2023 onward (528+ / CUDA 12.0+)** — embeds portable **PTX 8.0 (`sm_75`)** kernels that run on 2023+ laptops *and* auto-JIT natively onto RTX 40xx/50xx GPUs. *(No CUDA Toolkit needed to run a prebuilt binary.)*
+- **RAM:** 8 GB–128 GB (automatically scales to your real free VRAM & RAM while preserving OS headroom).
+- *(Not supported yet: CPU-only PCs without an NVIDIA GPU, AMD/Intel GPUs, macOS / Apple Silicon, or Windows on ARM.)*
 
 ---
 
-## How to Run Local Models (Pick Option A or Option B)
+## How to Run Local Models
 
-### Option A — Fastest Way (No Compiling, Ready in 60 Seconds)
+### Option A — Prebuilt Windows Binary (Ready in 60 Seconds)
 
-**Step 1 — Download the prebuilt engine (`~2.5 MB`):**  
-Go to [**Releases → v0.3.1**](https://github.com/rohitrppatil9188/ferrous-llm/releases/tag/v0.3.1) and download **`ferrous-llm-v0.3.1-win-x64.exe`**. Put it in any folder (for example, `C:\ferrous-llm\`).
+**Step 1 — Download the prebuilt engine (`~3.2 MB`):**  
+Go to [**Releases → v0.4.0**](https://github.com/rohitrppatil9188/ferrous-llm/releases/tag/v0.4.0) and download **`ferrous-llm-v0.4.0-win-x64.exe`**.
 
-**Step 2 — Download a GGUF model (pick one to start):**  
-Open PowerShell in that folder and run one of these commands:
-
+**Step 2 — Download any supported GGUF model (examples):**
 ```powershell
 mkdir models
 
-# Recommended #1 — Fast 8B MoE (6.96 GB, ~34–36 T/s real multi-topic on 4 GB VRAM)
+# Fast 8B MoE (~34–36 T/s on 4 GB VRAM)
 curl.exe -L --progress-bar -o .\models\LFM2.5-8B-A1B-Q6_K.gguf "https://huggingface.co/LiquidAI/LFM2.5-8B-A1B-GGUF/resolve/main/LFM2.5-8B-A1B-Q6_K.gguf"
 
-# Recommended #2 — 30B MoE 2-bit (11.26 GB, ~25–30 T/s real multi-topic on 4 GB VRAM)
+# 30B MoE 2-bit (~25–30 T/s on 4 GB VRAM)
 curl.exe -L --progress-bar -o .\models\Qwen3-30B-A3B-Q2_K.gguf "https://huggingface.co/unsloth/Qwen3-30B-A3B-GGUF/resolve/main/Qwen3-30B-A3B-Q2_K.gguf"
+
+# Gemma 3 1B (~142 T/s on 4 GB VRAM)
+curl.exe -L --progress-bar -o .\models\gemma-3-1b-it-Q4_K_M.gguf "https://huggingface.co/unsloth/gemma-3-1b-it-GGUF/resolve/main/gemma-3-1b-it-Q4_K_M.gguf"
 ```
 
-**Step 3 — Run it (interactive chat, single prompt, or speed benchmark):**
-
+**Step 3 — Chat, Run, or Benchmark:**
 ```powershell
 # 1) Interactive live-streaming chat (recommended!)
-.\ferrous-llm-v0.3.1-win-x64.exe chat --model .\models\LFM2.5-8B-A1B-Q6_K.gguf --ctx 1024 --threads 6
+.\ferrous-llm-v0.4.0-win-x64.exe chat --model .\models\LFM2.5-8B-A1B-Q6_K.gguf --ctx 1024 --threads 6
 
-# 2) Run a single prompt and exit
-.\ferrous-llm-v0.3.1-win-x64.exe run --model .\models\LFM2.5-8B-A1B-Q6_K.gguf --prompt "Explain quantum computing simply." --chat --max-tokens 128 --ctx 1024 --threads 6
+# 2) Single prompt
+.\ferrous-llm-v0.4.0-win-x64.exe run --model .\models\gemma-3-1b-it-Q4_K_M.gguf --prompt "Explain quantum computing simply." --chat --max-tokens 128 --ctx 1024 --threads 6
 
-# 3) Benchmark speed & see full VRAM / RAM / SSD telemetry
-.\ferrous-llm-v0.3.1-win-x64.exe bench --model .\models\LFM2.5-8B-A1B-Q6_K.gguf --max-tokens 64 --ctx 1024 --runs 3 --chat --threads 6
+# 3) Speed & memory telemetry benchmark
+.\ferrous-llm-v0.4.0-win-x64.exe bench --model .\models\LFM2.5-8B-A1B-Q6_K.gguf --max-tokens 64 --ctx 1024 --runs 3 --chat --threads 6
 ```
 
-*(In chat mode, type `/think` to toggle reasoning, `/stats` for speed & cache telemetry, `/clear` to reset chat while keeping experts warm in VRAM, or `/exit` to quit.)*
+*(In chat mode: `/think` toggles reasoning, `/stats` shows speed & cache hit rates, `/clear` resets chat while keeping experts warm in VRAM, `/exit` quits.)*
 
 ---
 
-### Option B — If You Cloned This Repository (`git clone`)
+### Option B — Build From Source (Windows & Linux x86-64)
 
-**Prerequisites to build from source:**
+**Prerequisites:**
 - [Rust](https://rustup.rs/) (`rustc >= 1.85`, edition 2024)
-- Visual Studio C++ Build Tools (MSVC)
-- [NVIDIA CUDA Toolkit](https://developer.nvidia.com/cuda-downloads) (`nvcc` in `CUDA_PATH` or `PATH`)
+- **Windows:** Visual Studio C++ Build Tools (MSVC) + NVIDIA CUDA Toolkit (`nvcc`)
+- **Linux:** Standard C/C++ toolchain + NVIDIA CUDA Toolkit (`nvcc` auto-discovered via `CUDA_PATH`, `/opt/cuda`, `/usr/local/cuda`, or `PATH`)
 
-*(Tip: If you don't have CUDA Toolkit or Rust installed, skip Step 2 below and just drop `ferrous-llm-v0.3.1-win-x64.exe` from [Releases](https://github.com/rohitrppatil9188/ferrous-llm/releases/latest) into the cloned folder!)*
-
-**1. Clone the repository:**
-```powershell
+```bash
 git clone https://github.com/rohitrppatil9188/ferrous-llm.git
 cd ferrous-llm
-```
 
-**2. Build the release binary (pure Rust + compiles CUDA kernels automatically):**
-```powershell
+# Build optimized release binary (0 external crates; compiles CUDA PTX automatically)
 cargo build --release
-```
-*(Optional: for maximum native speed on your exact GPU, set `$env:FERROUS_CUDA_ARCH = "sm_86"` for RTX 30xx, `"sm_89"` for RTX 40xx, or `"sm_120"` for RTX 50xx before `cargo build --release`. Default `sm_75` works universally across GTX 16xx–RTX 50xx.)*
 
-**3. Download a model into `.\models\`:**
-```powershell
-# Using curl (built into Windows):
-mkdir models
-curl.exe -L --progress-bar -o .\models\LFM2.5-8B-A1B-Q6_K.gguf "https://huggingface.co/LiquidAI/LFM2.5-8B-A1B-GGUF/resolve/main/LFM2.5-8B-A1B-Q6_K.gguf"
-
-# Or using the included parallel multi-stream downloader (resumable + SHA-256 verified):
-python scripts/download_hf_gguf.py unsloth/Qwen3-30B-A3B-GGUF Qwen3-30B-A3B-Q2_K.gguf ./models
-```
-
-**4. Run local models (copy-paste commands):**
-
-```powershell
-# 1) Interactive live-streaming chat (recommended!)
-.\target\release\ferrous-llm.exe chat --model .\models\LFM2.5-8B-A1B-Q6_K.gguf --ctx 1024 --threads 6
-
-# 2) Run a single prompt and exit
-.\target\release\ferrous-llm.exe run --model .\models\Qwen3-30B-A3B-Q2_K.gguf --prompt "Explain quantum computing simply." --chat --max-tokens 128 --ctx 1024 --threads 6
-
-# 3) Benchmark speed & see full VRAM / RAM / SSD telemetry
-.\target\release\ferrous-llm.exe bench --model .\models\LFM2.5-8B-A1B-Q6_K.gguf --max-tokens 64 --ctx 1024 --runs 3 --chat --threads 6
-
-# 4) Run 51 GB Qwen4-35B-A3B (UD-Q6_K) with built-in MTP speculative decoding + 0 MB RAM Engram!
-#    (Place both split files in .\models\ or pass --ple <path-to-split-2.gguf>)
-.\target\release\ferrous-llm.exe chat --model .\models\Qwen4-35B-A3B-UD-Q6_K-00001-of-00002.gguf --spec mtp --spec-k 3 --no-think --ctx 1024 --threads 6
-```
-
-**Useful in-chat commands:**
-- `/think` — turn step-by-step reasoning ON or OFF
-- `/stats` — show exact tokens/sec, VRAM/RAM/SSD hit rates, and memory usage
-- `/clear` — start a new conversation (keeps hot experts warm in VRAM!)
-- `/exit` — quit chat
-
-**Run the built-in math, tokenizer, sampler & GPU verification suite (13 unit tests):**
-```powershell
+# Run full built-in math, quant, tokenizer, MLA, GDN & corrupted-GGUF hardening suite
 cargo test --release -- --nocapture
+
+# Launch interactive chat (Windows: .\target\release\ferrous-llm.exe | Linux: ./target/release/ferrous-llm)
+./target/release/ferrous-llm chat --model ./models/LFM2.5-8B-A1B-Q6_K.gguf --ctx 1024 --threads 6
 ```
 
----
-
-## What Works & Current Limitations (Honest Scope)
-
-Because FerrousLLM is written **100% from scratch** (not a `llama.cpp` wrapper), it supports specific architectures and GGUF quantization types rather than every model ever released:
-
-### What Works Today (Including Untested Sizes & Fine-Tunes)
-- **Supported Architectures:**
-  - **MoE:** `Qwen4-MoE` (`qwen4exp` + Engram + MTP/DFlash2), `Qwen3-MoE` (`qwen3moe`, e.g., 30B-A3B), `LFM2 / LFM2.5-MoE` (`lfm2moe`, e.g., 8B-A1B / 24B-A2B), `gpt-oss` (`gpt-oss`, e.g., 20B).
-  - **Dense:** `Llama` / `Mistral` / `SmolLM` (`llama`), `Qwen2 / Qwen2.5` (`qwen2`), `Qwen3` (`qwen3`).
-- **Supported GGUF Quantizations:**  
-  `Q2_K`, `Q3_K`, `Q4_K` (`Q4_K_M` / `Q4_K_S`), `Q5_K`, `Q6_K`, `Q4_0`, `Q5_0`, `Q8_0`, `MXFP4`, `F16`, `BF16`, `F32`.
-- **Automatic Hardware Scaling:** Automatically detects your GPU's free VRAM, system RAM (up to 128 GB+), and CPU SIMD (`AVX-512 VNNI` or `AVX2`) at startup.
-
-### Current Gaps / Not Supported Yet
-- **Architectures not yet implemented:** Gemma 2/3, Phi-3/4, DeepSeek-V3 (MLA), Qwen3.5/3.8 hybrid-dense, and Vision/Multimodal (VL) models. *(Unsupported models exit cleanly at load time with an error message.)*
-- **Quantizations not yet implemented:** I-quants (`IQ1`, `IQ2`, `IQ3`, `IQ4_XS` / `IQ4_NL`) and legacy `Q4_1` / `Q5_1`.
-- **Hardware / OS not yet supported:** Requires an NVIDIA GPU on 64-bit Windows (`nvcuda.dll`). No CPU-only fallback without an NVIDIA GPU, no AMD/Intel GPU backend, and no Linux / macOS / ARM builds yet.
-- **Physical Testing Note:** All benchmark numbers above were physically measured on an **NVIDIA RTX 3050 Laptop (4 GB VRAM) + 16 GB RAM**. Universal **PTX 8.0 (`sm_75`)** forward-compatibility targets GTX 16xx through RTX 50xx (`sm_120`), though RTX 40xx/50xx cards have not been physically benchmarked by the author yet — community benchmark reports are welcome!
+*(Optional native GPU tuning: set `FERROUS_CUDA_ARCH=sm_86` for RTX 30xx, `sm_89` for RTX 40xx, or `sm_120` for RTX 50xx before `cargo build --release`.)*
 
 ---
 
-## Under the Hood: How It Works (Technical Deep Dive)
+## Honest Scope & Intentionally Deferred Items
 
-### Key Improvements in `v0.3.1` & Why Choose FerrousLLM on 4 GB / 16 GB Laptops
-**Real bugs caught & fixed in `v0.3.1` (full audit vs. `llama.cpp b13548`):**
-- **Exact Tokenizer & Chat Templates (`0/20 → 80/80`):** Rewrote pure-Rust 7-branch pre-tokenizers (`Qwen2`, `Llama3`/`Lfm2`, `Qwen35`/`Qwen4`), added `ignore_merges`, BOS deduplication, and exact official `<think>` ON/OFF templates.
-- **100% Deterministic MoE Routing:** Replaced randomized `HashMap` with sorted `BTreeMap` + deterministic tie-breaking.
-- **CPU/GPU `Q8_1` Rounding Parity (`0.00e0–1.44e-6`):** Switched CPU quantizer to `round_ties_even()` matching CUDA `__float2int_rn`.
-- **Fixed `repeat_penalty` & Multi-Turn Chat:** Penalizes each unique history token once (not `penalty^k`), fixed `Qwen4` WDDM VRAM double-clamp & incremental multi-turn KV/GDN chat, and expanded automated regression coverage to **13 passing tests**.
+We never claim support for an architecture or quantization until a real GGUF is run end-to-end and parity-checked against `llama.cpp`. Currently deferred to dedicated milestones (all rejected cleanly with helpful errors rather than crashing or printing silent garbage):
 
-**5 Major Real-World Advantages Over Tuned `llama.cpp b13548` & `Ollama v0.40.14`:**
-1. **Zero Windows RAM Choking (`1.0–5.2 GiB` Free vs. `0.00–0.31 GiB`):** Unbuffered Direct I/O (`FILE_FLAG_NO_BUFFERING`) strictly bounds RAM and never lets Windows `mmap` fill 100% of physical RAM on 25–51 GB models (and uses **`1.83×` less RAM** on `LFM2.5`).
-2. **Fast Out of the Box:** Beats `llama.cpp`'s own auto `--moe-cache-fit` / `-cmoe` by **`2.3×–3.3×`** without needing 47 manual CLI flags, and beats `Ollama v0.40.14` by **`1.7×–2.8×`** across all supported models.
-3. **Faster Cold Starts, First-Word Latency & Giant-Model Chat:** Wins cold-start decode (**`1.14×–2.47×`**), 30B–35B diverse TTFT (**`1.4×–4.8×`**), 25–51 GB 4-turn chat (**`+21%–27%`**), and 25–51 GB load times (**`3.6×–4.6×`**).
-4. **Native Cross-Drive Split Streaming (`--ple`):** Streams 51 GB `Qwen4`'s 21.8 GB Engram directly off a second drive at **`0 MiB` RAM / `0 MiB` VRAM** (no 27 GB folder copying required).
-5. **Verified Intelligence Parity (`46/48` vs `43/48`):** Matches `llama.cpp` on math, **12/12 live-executed Python coding tests**, logic, and QA in a single `2.55 MB` pure-Rust binary with **0 third-party crates**.
+- **Vision / Multimodal (`mmproj` / CLIP / SigLIP / Qwen-VL / Gemma-3-VL image input):** Companion text GGUFs run text-only cleanly; `mmproj` projector files exit cleanly with a clear diagnostic until a dedicated zero-dependency vision encoder milestone lands.
+- **Gemma 4 (`gemma4`) & `qwen35moe`:** Cleanly rejected until implemented and real-GGUF verified.
+- **Larger Unverified Variants:** Gemma 3 4B/12B/27B linear RoPE scaling (`factor=8` on global layers), DeepSeek-V3/R1 `q_lora_rank > 0` / group-limited routing, and untied `qwen35` (e.g., `Qwen3.8-27B`) are code-implemented and unit-tested, but not yet run on those multi-GB GGUFs locally.
+- **Dense I-Quant Kernel Speed:** Dense I-quants (`IQ4_XS`, `IQ3_*`, `IQ2_*`, `IQ1_*`) are mathematically verified against `llama.cpp` (`gemma-2-2b-IQ4_XS` runs at `16.05 T/s` on RTX 3050); 2-row warp-LUT micro-optimization is planned next.
 
-**FerrousLLM's 3-Tier Per-Expert Memory Engine:**
+---
+
+## Under the Hood: 3-Tier Per-Expert Memory Engine
 
 ```
 +-----------------------------------------------------------------------+
 |  Tier 0 — GPU VRAM (Safe Auto-Budget, ~180+ GB/s GDDR6)               |
-|  • Keeps 100% of Attention / GDN / ShortConv / Shared layers on GPU   |
+|  • Keeps 100% of Attention / MLA / GDN / ShortConv / Shared on GPU    |
 |  • Dynamic per-expert LFU/LRU hot-cache across ALL layers             |
 |    (achieves 55%–85% VRAM hit rate using only 8%–41% of experts!)     |
 +-----------------------------------^-----------------------------------+
                                     | Async PCIe Swap-Demote (0 stalls)
 +-----------------------------------v-----------------------------------+
 |  Tier 1 — Bounded System RAM Cache (AVX-512 VNNI / AVX2 on CPU)       |
-|  • Auto-sized to always leave >= 1.5 GiB free for Windows             |
+|  • Auto-sized to preserve OS RAM headroom (zero swap thrashing!)      |
 |  • 4K-aligned slabs act as zero-copy Direct I/O targets               |
 +-----------------------------------^-----------------------------------+
                                     | QD=6..32 Overlapped Direct I/O
 +-----------------------------------v-----------------------------------+
-|  Tier 2 — NVMe SSD Streaming (FILE_FLAG_NO_BUFFERING, Read-Only)      |
-|  • Bypasses Windows OS page cache completely (zero swap thrashing!)   |
+|  Tier 2 — NVMe SSD Streaming (Win32 NO_BUFFERING / Linux O_DIRECT)    |
+|  • Bypasses OS page cache completely (zero RAM bloat!)                |
 |  • 5 us GPU shadow-router prefetches Layer l+1 cold misses early      |
 |  • Qwen4's 21.8 GB Engram streams directly from SSD (0 MiB RAM/VRAM!) |
 +-----------------------------------------------------------------------+
 ```
 
-### Key Low-Level Optimizations
-- **Zero-Trap Windows WDDM Sync**: Replaces 48× per-layer `cuStreamSynchronize` kernel traps with mapped-pinned host spin-sync (`signal_host_flag`) and fuses CPU MoE residual adds directly into CUDA Graphs (`vec_add_if_flag`).
-- **Indirect-Control Graphed GPU MoE**: Collapses multi-expert Gate/Up + SwiGLU + Down GPU launches into a single `cuGraphLaunch` per layer (`MoeIndirectCtrl`).
-- **Laptop GPU P0 Boost Micro-Heartbeat**: Prevents Windows/NVIDIA from dropping laptop GPUs into P8 idle clocks (`405 MHz` VRAM) during long CPU/NVMe MoE layers via a live-calibrated `0.60 ms` register-only pulse.
-- **Native Speculative Decoding**: Built-in `Qwen4` Multi-Token Prediction (`blk.40` MTP with `0.08 ms` zero-MoE KV catchup), `DFlash2` block-diffusion drafting, and lossless multi-order N-Gram prompt lookup.
-- **Custom Quantized Kernels (Hand-written CUDA PTX + AVX-512 VNNI / AVX2)**: Supports `F32`, `F16`, `BF16`, `Q4_0`, `Q5_0`, `Q8_0`, `MXFP4`, `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`.
-
-### Supported Model Architectures
-- **MoE Models:** `Qwen4-MoE` (`qwen4exp`: Hyper-Connections, Gated Delta Net, FullAttn HD=256, SSD-Direct PLE Engram, MTP, DFlash2), `Qwen3-MoE`, `LFM2 / LFM2.5-MoE` (ShortConv + GQA + MoE), `gpt-oss` (MXFP4 + SwiGLU-OAI + Attention Sinks).
-- **Dense Models:** `Llama`, `Mistral`, `Qwen2`, `Qwen3` (VRAM-resident full CUDA Graphs + hybrid GPU/RAM/Ping-Pong NVMe streaming for 12B–24B dense models).
-
 ### Architecture & Engineering Docs
-- **[BENCHMARKS_V2.md](BENCHMARKS_V2.md)** — **Current V2 Fair Benchmarks**, 47-config `llama.cpp b13548` tuning sweep, fixed Ollama tests, and 48-task Intelligence Parity scorecard
-- **[PROJECT_STATE.md](PROJECT_STATE.md)** — Verified `v0.3.1` engine state, landed fixes, regression tests, and roadmap
+- **[PROJECT_STATE.md](PROJECT_STATE.md)** — Verified `v0.4.0` quantization & architecture matrices, parity proof, adversarial hardening summary, and roadmap
+- **[BENCHMARKS_V2.md](BENCHMARKS_V2.md)** — Fair V2 apples-to-apples benchmarks, 47-config `llama.cpp b13548` tuning sweep, fixed Ollama tests, and 48-task Intelligence Parity scorecard
 - [DESIGN.md](DESIGN.md) — Engine architecture, memory hierarchy, and hardware roofline analysis
-- [HEAD_TO_HEAD_BENCHMARK.md](HEAD_TO_HEAD_BENCHMARK.md) — *(Archived v0.3.0)* Earlier comparison vs. `llama.cpp b13363` and `Ollama v0.40.14`
-- [BENCHMARK_REPORT.md](BENCHMARK_REPORT.md) — *(Archived v0.3.0)* Early Wave 7 optimization history across all 8 tested models
+- [CONTRIBUTING.md](CONTRIBUTING.md) — Zero-crate contributor guidelines & Windows/Linux build instructions
+- [HEAD_TO_HEAD_BENCHMARK.md](HEAD_TO_HEAD_BENCHMARK.md) & [BENCHMARK_REPORT.md](BENCHMARK_REPORT.md) — *(Archived v0.3.0)* Early optimization history
 
 ---
 

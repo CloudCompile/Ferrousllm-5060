@@ -64,10 +64,14 @@ fn compile_with_nvrtc(
 
         let common_src = std::fs::read_to_string(kernels_dir.join("common.cuh"))
             .expect("read kernels/common.cuh");
+        let iq_src = std::fs::read_to_string(kernels_dir.join("iq_tables.cuh"))
+            .expect("read kernels/iq_tables.cuh");
         let common_c = CString::new(common_src).unwrap();
+        let iq_c = CString::new(iq_src).unwrap();
         let common_name = CString::new("common.cuh").unwrap();
-        let headers = [common_c.as_ptr()];
-        let inc_names = [common_name.as_ptr()];
+        let iq_name = CString::new("iq_tables.cuh").unwrap();
+        let headers = [common_c.as_ptr(), iq_c.as_ptr()];
+        let inc_names = [common_name.as_ptr(), iq_name.as_ptr()];
 
         let virt_arch = if let Some(rest) = cuda_arch.strip_prefix("sm_") {
             format!("compute_{rest}")
@@ -88,7 +92,7 @@ fn compile_with_nvrtc(
             let name_c = CString::new(*cu_name).unwrap();
 
             let mut prog: NvrtcProgram = std::ptr::null_mut();
-            let rc = create(&mut prog, src_c.as_ptr(), name_c.as_ptr(), 1, headers.as_ptr(), inc_names.as_ptr());
+            let rc = create(&mut prog, src_c.as_ptr(), name_c.as_ptr(), headers.len() as c_int, headers.as_ptr(), inc_names.as_ptr());
             assert_eq!(rc, 0, "nvrtcCreateProgram({cu_name}) failed with rc={rc}");
 
             let crc = compile(prog, opts.len() as c_int, opts.as_ptr());
@@ -138,6 +142,7 @@ fn main() {
     let kernels_dir = manifest_dir.join("kernels");
 
     println!("cargo:rerun-if-changed=kernels/common.cuh");
+    println!("cargo:rerun-if-changed=kernels/iq_tables.cuh");
     println!("cargo:rerun-if-changed=kernels/quant_gemv.cu");
     println!("cargo:rerun-if-changed=kernels/ops.cu");
     println!("cargo:rerun-if-changed=kernels/attention.cu");

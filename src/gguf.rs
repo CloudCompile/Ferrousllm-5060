@@ -321,12 +321,29 @@ impl<'a> Cursor<'a> {
         Self { data, pos: 0 }
     }
     fn read_bytes(&mut self, n: usize) -> Result<&'a [u8], String> {
-        if self.pos + n > self.data.len() {
+        let end = self.pos.checked_add(n).ok_or_else(|| {
+            format!("GGUF integer overflow at {} (need {})", self.pos, n)
+        })?;
+        if end > self.data.len() {
             return Err(format!("GGUF unexpected EOF at {} (need {})", self.pos, n));
         }
-        let s = &self.data[self.pos..self.pos + n];
-        self.pos += n;
+        let s = &self.data[self.pos..end];
+        self.pos = end;
         Ok(s)
+    }
+    fn check_array_count(&self, count_u64: u64, min_elem_bytes: usize, key: &str) -> Result<(usize, usize), String> {
+        let count = usize::try_from(count_u64)
+            .map_err(|_| format!("Corrupted GGUF array '{key}': count {count_u64} overflows usize"))?;
+        let min_bytes = count
+            .checked_mul(min_elem_bytes)
+            .ok_or_else(|| format!("Corrupted GGUF array '{key}': byte size overflow (count={count})"))?;
+        let rem = self.data.len().saturating_sub(self.pos);
+        if min_bytes > rem {
+            return Err(format!(
+                "Truncated or corrupted GGUF array '{key}': claims {count} elements ({min_bytes} bytes) but only {rem} bytes remain"
+            ));
+        }
+        Ok((count, min_bytes))
     }
     fn u8(&mut self) -> Result<u8, String> {
         Ok(self.read_bytes(1)?[0])
@@ -359,7 +376,9 @@ impl<'a> Cursor<'a> {
         Ok(f64::from_le_bytes(self.read_bytes(8)?.try_into().unwrap()))
     }
     fn string(&mut self) -> Result<String, String> {
-        let len = self.u64()? as usize;
+        let len_u64 = self.u64()?;
+        let len = usize::try_from(len_u64)
+            .map_err(|_| format!("Corrupted GGUF string length: {len_u64}"))?;
         let b = self.read_bytes(len)?;
         Ok(String::from_utf8_lossy(b).into_owned())
     }
@@ -379,10 +398,11 @@ impl<'a> Cursor<'a> {
             12 => Ok(GgufValue::F64(self.f64()?)),
             9 => {
                 let etype = self.u32()?;
-                let count = self.u64()? as usize;
+                let count_u64 = self.u64()?;
                 let keep_str = key == "tokenizer.ggml.tokens" || key == "tokenizer.ggml.merges";
                 match etype {
                     4 => {
+                        let (count, _) = self.check_array_count(count_u64, 4, key)?;
                         let mut v = Vec::with_capacity(count);
                         for _ in 0..count {
                             v.push(self.u32()?);
@@ -390,6 +410,7 @@ impl<'a> Cursor<'a> {
                         Ok(GgufValue::ArrU32(v))
                     }
                     5 => {
+                        let (count, _) = self.check_array_count(count_u64, 4, key)?;
                         let mut v = Vec::with_capacity(count);
                         for _ in 0..count {
                             v.push(self.i32()?);
@@ -397,6 +418,7 @@ impl<'a> Cursor<'a> {
                         Ok(GgufValue::ArrI32(v))
                     }
                     6 => {
+                        let (count, _) = self.check_array_count(count_u64, 4, key)?;
                         let mut v = Vec::with_capacity(count);
                         for _ in 0..count {
                             v.push(self.f32()?);
@@ -404,6 +426,7 @@ impl<'a> Cursor<'a> {
                         Ok(GgufValue::ArrF32(v))
                     }
                     8 => {
+                        let (count, _) = self.check_array_count(count_u64, 8, key)?;
                         if keep_str {
                             let mut v = Vec::with_capacity(count);
                             for _ in 0..count {
@@ -412,26 +435,32 @@ impl<'a> Cursor<'a> {
                             Ok(GgufValue::ArrStr(v))
                         } else {
                             for _ in 0..count {
-                                let len = self.u64()? as usize;
+                                let len_u64 = self.u64()?;
+                                let len = usize::try_from(len_u64)
+                                    .map_err(|_| format!("Corrupted GGUF string element length: {len_u64}"))?;
                                 self.read_bytes(len)?;
                             }
                             Ok(GgufValue::ArrOther(count))
                         }
                     }
                     7 => {
+                        let (count, _) = self.check_array_count(count_u64, 1, key)?;
                         let raw = self.read_bytes(count)?;
                         let v: Vec<bool> = raw.iter().map(|&b| b != 0).collect();
                         Ok(GgufValue::ArrBool(v))
                     }
                     0 | 1 => {
+                        let (count, _) = self.check_array_count(count_u64, 1, key)?;
                         self.read_bytes(count)?;
                         Ok(GgufValue::ArrOther(count))
                     }
                     2 | 3 => {
-                        self.read_bytes(count * 2)?;
+                        let (count, bytes) = self.check_array_count(count_u64, 2, key)?;
+                        self.read_bytes(bytes)?;
                         Ok(GgufValue::ArrOther(count))
                     }
                     10 => {
+                        let (count, _) = self.check_array_count(count_u64, 8, key)?;
                         let mut v = Vec::with_capacity(count);
                         for _ in 0..count {
                             v.push(self.u64()?);
@@ -439,7 +468,8 @@ impl<'a> Cursor<'a> {
                         Ok(GgufValue::ArrU64(v))
                     }
                     11 | 12 => {
-                        self.read_bytes(count * 8)?;
+                        let (count, bytes) = self.check_array_count(count_u64, 8, key)?;
+                        self.read_bytes(bytes)?;
                         Ok(GgufValue::ArrOther(count))
                     }
                     _ => Err(format!("Unsupported GGUF array element type {etype} for {key}")),
@@ -465,10 +495,17 @@ impl GgufFile {
         if version != 2 && version != 3 {
             return Err(format!("Unsupported GGUF version: {version}"));
         }
-        let tensor_count = cur.u64()? as usize;
-        let kv_count = cur.u64()? as usize;
+        let tensor_count_u64 = cur.u64()?;
+        let kv_count_u64 = cur.u64()?;
+        if tensor_count_u64 > 1_000_000 || kv_count_u64 > 1_000_000 {
+            return Err(format!(
+                "Corrupted GGUF header: unreasonable counts (tensors={tensor_count_u64}, kvs={kv_count_u64})"
+            ));
+        }
+        let tensor_count = tensor_count_u64 as usize;
+        let kv_count = kv_count_u64 as usize;
 
-        let mut metadata = HashMap::with_capacity(kv_count);
+        let mut metadata = HashMap::with_capacity(kv_count.min(4096));
         for _ in 0..kv_count {
             let key = cur.string()?;
             let vtype = cur.u32()?;
@@ -480,18 +517,28 @@ impl GgufFile {
             .get("general.alignment")
             .and_then(|v| v.as_usize())
             .unwrap_or(32);
+        if alignment == 0 || !alignment.is_power_of_two() || alignment > 65536 {
+            return Err(format!("Corrupted GGUF header: invalid general.alignment={alignment}"));
+        }
 
-        let mut raw_tensors = Vec::with_capacity(tensor_count);
+        let mut raw_tensors = Vec::with_capacity(tensor_count.min(4096));
         for _ in 0..tensor_count {
             let name = cur.string()?;
             let n_dims = cur.u32()? as usize;
+            if n_dims == 0 || n_dims > 8 {
+                return Err(format!("Corrupted GGUF tensor '{name}': invalid n_dims={n_dims}"));
+            }
             let mut dims = Vec::with_capacity(n_dims);
             for _ in 0..n_dims {
-                dims.push(cur.u64()?);
+                let d = cur.u64()?;
+                if d == 0 {
+                    return Err(format!("Corrupted GGUF tensor '{name}': zero dimension"));
+                }
+                dims.push(d);
             }
             let type_id = cur.u32()?;
             let ggml_type = GgmlType::from_u32(type_id)
-                .ok_or_else(|| format!("Unsupported GGML type {type_id} for tensor {name}"))?;
+                .ok_or_else(|| format!("Unsupported GGML type {type_id} for tensor '{name}'"))?;
             let rel_offset = cur.u64()?;
             raw_tensors.push((name, dims, ggml_type, rel_offset));
         }
@@ -503,13 +550,45 @@ impl GgufFile {
             (cur.pos + alignment - rem) as u64
         };
 
-        let mut tensors = HashMap::with_capacity(tensor_count);
-        let mut tensor_list = Vec::with_capacity(tensor_count);
+        let file_len = mmap.len() as u64;
+        if tensor_data_offset > file_len {
+            return Err(format!(
+                "Truncated GGUF file: tensor_data_offset ({tensor_data_offset}) exceeds file size ({file_len})"
+            ));
+        }
+
+        let mut tensors = HashMap::with_capacity(tensor_count.min(4096));
+        let mut tensor_list = Vec::with_capacity(tensor_count.min(4096));
         for (name, dims, ggml_type, rel_offset) in raw_tensors {
             let ne0 = dims.first().copied().unwrap_or(1) as usize;
-            let n_rows: usize = dims.iter().skip(1).map(|&d| d as usize).product::<usize>().max(1);
-            let nbytes = n_rows * ggml_type.row_bytes(ne0);
-            let file_offset = tensor_data_offset + rel_offset;
+            let bsz = ggml_type.block_size();
+            if ne0 % bsz != 0 {
+                return Err(format!(
+                    "Corrupted GGUF tensor '{name}': ne0={ne0} not divisible by {} block size {bsz}",
+                    ggml_type.name()
+                ));
+            }
+            let mut n_rows: usize = 1;
+            for &d in dims.iter().skip(1) {
+                n_rows = n_rows
+                    .checked_mul(d as usize)
+                    .ok_or_else(|| format!("Corrupted GGUF tensor '{name}': dimension overflow"))?;
+            }
+            let rbytes = ggml_type.row_bytes(ne0);
+            let nbytes = n_rows
+                .checked_mul(rbytes)
+                .ok_or_else(|| format!("Corrupted GGUF tensor '{name}': byte-size overflow"))?;
+            let file_offset = tensor_data_offset
+                .checked_add(rel_offset)
+                .ok_or_else(|| format!("Corrupted GGUF tensor '{name}': offset overflow"))?;
+            let end_offset = file_offset
+                .checked_add(nbytes as u64)
+                .ok_or_else(|| format!("Corrupted GGUF tensor '{name}': end-offset overflow"))?;
+            if end_offset > file_len {
+                return Err(format!(
+                    "Truncated or corrupted GGUF tensor '{name}': spans bytes [{file_offset}..{end_offset}) past EOF ({file_len})"
+                ));
+            }
             tensor_list.push(name.clone());
             tensors.insert(
                 name.clone(),
@@ -540,7 +619,7 @@ impl GgufFile {
         self.metadata
             .get("general.architecture")
             .and_then(|v| v.as_str())
-            .unwrap_or("llama")
+            .unwrap_or("unknown")
     }
 
     pub fn get_u32(&self, key: &str) -> Option<u32> {
@@ -618,9 +697,24 @@ impl GgufSplitMeta {
         let path_buf = path.as_ref().to_path_buf();
         let mut f = std::fs::File::open(&path_buf)
             .map_err(|e| format!("Failed to open split GGUF {:?}: {e}", path_buf))?;
-        let mut header = vec![0u8; 65536];
-        let n = f.read(&mut header).map_err(|e| format!("Read split GGUF header failed: {e}"))?;
-        header.truncate(n);
+        let file_len = f
+            .metadata()
+            .map_err(|e| format!("Failed to stat split GGUF {:?}: {e}", path_buf))?
+            .len();
+        // Read up to 4 MiB of header cleanly (looping over short reads) without mmapping multi-GB payloads!
+        let to_read = (file_len as usize).min(4 * 1024 * 1024);
+        let mut header = vec![0u8; to_read];
+        let mut got = 0usize;
+        while got < to_read {
+            let n = f
+                .read(&mut header[got..])
+                .map_err(|e| format!("Read split GGUF header failed: {e}"))?;
+            if n == 0 {
+                break;
+            }
+            got += n;
+        }
+        header.truncate(got);
 
         let mut cur = Cursor::new(&header);
         if cur.read_bytes(4)? != b"GGUF" {
@@ -630,8 +724,15 @@ impl GgufSplitMeta {
         if version != 2 && version != 3 {
             return Err(format!("Unsupported split GGUF version: {version}"));
         }
-        let tensor_count = cur.u64()? as usize;
-        let kv_count = cur.u64()? as usize;
+        let tensor_count_u64 = cur.u64()?;
+        let kv_count_u64 = cur.u64()?;
+        if tensor_count_u64 > 1_000_000 || kv_count_u64 > 1_000_000 {
+            return Err(format!(
+                "Corrupted split GGUF header: unreasonable counts (tensors={tensor_count_u64}, kvs={kv_count_u64})"
+            ));
+        }
+        let tensor_count = tensor_count_u64 as usize;
+        let kv_count = kv_count_u64 as usize;
 
         let mut alignment = 32usize;
         for _ in 0..kv_count {
@@ -644,18 +745,28 @@ impl GgufSplitMeta {
                 }
             }
         }
+        if alignment == 0 || !alignment.is_power_of_two() || alignment > 65536 {
+            return Err(format!("Corrupted split GGUF header: invalid general.alignment={alignment}"));
+        }
 
-        let mut raw_tensors = Vec::with_capacity(tensor_count);
+        let mut raw_tensors = Vec::with_capacity(tensor_count.min(4096));
         for _ in 0..tensor_count {
             let name = cur.string()?;
             let n_dims = cur.u32()? as usize;
+            if n_dims == 0 || n_dims > 8 {
+                return Err(format!("Corrupted split GGUF tensor '{name}': invalid n_dims={n_dims}"));
+            }
             let mut dims = Vec::with_capacity(n_dims);
             for _ in 0..n_dims {
-                dims.push(cur.u64()?);
+                let d = cur.u64()?;
+                if d == 0 {
+                    return Err(format!("Corrupted split GGUF tensor '{name}': zero dimension"));
+                }
+                dims.push(d);
             }
             let type_id = cur.u32()?;
             let ggml_type = GgmlType::from_u32(type_id)
-                .ok_or_else(|| format!("Unsupported GGML type {type_id} in split for {name}"))?;
+                .ok_or_else(|| format!("Unsupported GGML type {type_id} in split for '{name}'"))?;
             let rel_offset = cur.u64()?;
             raw_tensors.push((name, dims, ggml_type, rel_offset));
         }
@@ -666,13 +777,43 @@ impl GgufSplitMeta {
         } else {
             (cur.pos + alignment - rem) as u64
         };
+        if tensor_data_offset > file_len {
+            return Err(format!(
+                "Truncated split GGUF: tensor_data_offset ({tensor_data_offset}) exceeds file size ({file_len})"
+            ));
+        }
 
-        let mut tensors = HashMap::with_capacity(tensor_count);
+        let mut tensors = HashMap::with_capacity(tensor_count.min(4096));
         for (name, dims, ggml_type, rel_offset) in raw_tensors {
             let ne0 = dims.first().copied().unwrap_or(1) as usize;
-            let n_rows: usize = dims.iter().skip(1).map(|&d| d as usize).product::<usize>().max(1);
-            let nbytes = n_rows.saturating_mul(ggml_type.row_bytes(ne0));
-            let file_offset = tensor_data_offset + rel_offset;
+            let bsz = ggml_type.block_size();
+            if ne0 % bsz != 0 {
+                return Err(format!(
+                    "Corrupted split GGUF tensor '{name}': ne0={ne0} not divisible by {} block size {bsz}",
+                    ggml_type.name()
+                ));
+            }
+            let mut n_rows: usize = 1;
+            for &d in dims.iter().skip(1) {
+                n_rows = n_rows
+                    .checked_mul(d as usize)
+                    .ok_or_else(|| format!("Corrupted split GGUF tensor '{name}': dimension overflow"))?;
+            }
+            let rbytes = ggml_type.row_bytes(ne0);
+            let nbytes = n_rows
+                .checked_mul(rbytes)
+                .ok_or_else(|| format!("Corrupted split GGUF tensor '{name}': byte-size overflow"))?;
+            let file_offset = tensor_data_offset
+                .checked_add(rel_offset)
+                .ok_or_else(|| format!("Corrupted split GGUF tensor '{name}': offset overflow"))?;
+            let end_offset = file_offset
+                .checked_add(nbytes as u64)
+                .ok_or_else(|| format!("Corrupted split GGUF tensor '{name}': end-offset overflow"))?;
+            if end_offset > file_len {
+                return Err(format!(
+                    "Truncated or corrupted split GGUF tensor '{name}': spans bytes [{file_offset}..{end_offset}) past EOF ({file_len})"
+                ));
+            }
             tensors.insert(
                 name.clone(),
                 TensorInfo {
