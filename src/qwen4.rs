@@ -1128,7 +1128,7 @@ impl Qwen4Model {
         let cal_ms = (dur_s(t_cal.elapsed()) * 1000.0).max(0.25);
         let p0_iters_per_ms = (cal_iters as f64 / cal_ms).clamp(15_000.0, 90_000.0);
 
-        Ok(Self {
+        let mut model = Self {
             gguf,
             cfg,
             tokenizer,
@@ -1173,7 +1173,103 @@ impl Qwen4Model {
             mtp_pre_graphs: HashMap::new(),
             mtp_post_graphs: HashMap::new(),
             mtp_kv_only_graphs: HashMap::new(),
-        })
+        };
+        if opts.preload {
+            model.prewarm_moe_caches()?;
+            eprintln!("[load] Total ready (with prewarm) in {:.2}s", dur_s(t0.elapsed()));
+        }
+        Ok(model)
+    }
+
+    /// Fill VRAM, then RAM, with the trunk experts at startup, best router prior (row L2 norm) first.
+    /// Skipped when under 70% of the experts fit: there, prompt prefill should pick the hot ones.
+    fn prewarm_moe_caches(&mut self) -> Result<(), String> {
+        const WAVE_EXPERTS: usize = crate::tiered::MAX_QD / 3;
+        let n_exp = self.cfg.n_experts;
+        let dim = self.cfg.dim;
+        let total = self.layers.len() * n_exp;
+        let v_slots = self.vram_exp_cache.num_slots;
+        let r_slots = self.ram_exp_cache.capacity_slots();
+        if (v_slots + r_slots) * 100 < total * 70 {
+            return Ok(());
+        }
+        let t0 = Instant::now();
+
+        // (rank within layer, layer, expert): sorting interleaves layers, so each gets an equal share.
+        let mut order: Vec<(usize, usize, usize)> = Vec::with_capacity(total);
+        let mut row = vec![0.0f32; dim];
+        for l in 0..self.layers.len() {
+            let info = self.gguf.tensor(&format!("blk.{l}.ffn_gate_inp.weight"))?;
+            let raw = self.gguf.tensor_bytes(info);
+            let rb = info.ggml_type.row_bytes(dim);
+            let mut scored: Vec<(f32, usize)> = (0..n_exp)
+                .map(|e| {
+                    dequantize_row(info.ggml_type, &raw[e * rb..(e + 1) * rb], &mut row);
+                    (row.iter().map(|v| v * v).sum(), e)
+                })
+                .collect();
+            scored.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
+            order.extend(scored.iter().enumerate().map(|(rank, &(_, e))| (rank, l, e)));
+        }
+        order.sort_unstable();
+        order.truncate(v_slots + r_slots);
+        let (vram_plan, ram_plan) = order.split_at_mut(v_slots.min(total));
+        // Read each tier in file order.
+        let layers = &self.layers;
+        let disk_off = |&(_, l, e): &(usize, usize, usize)| layers[l].moe_expert_locs[e].gate_off;
+        vram_plan.sort_unstable_by_key(disk_off);
+        ram_plan.sort_unstable_by_key(disk_off);
+        let key_of = |l: usize, e: usize| ExpertKey { layer: l as u16, expert: e as u16 };
+        let mut io_bytes = 0u64;
+
+        let mut bufs: Vec<Vec<u8>> = vec![Vec::new(); WAVE_EXPERTS];
+        for chunk in vram_plan.chunks(WAVE_EXPERTS) {
+            let mut reqs: Vec<DirectReadReq<'_>> = Vec::with_capacity(chunk.len() * 3);
+            for (buf, &(_, l, e)) in bufs.iter_mut().zip(chunk) {
+                let loc = layers[l].moe_expert_locs[e];
+                buf.resize(loc.total_bytes(), 0);
+                let (g, rest) = buf.split_at_mut(loc.gate_bytes);
+                let (u, d) = rest.split_at_mut(loc.up_bytes);
+                reqs.push(DirectReadReq { file_offset: loc.gate_off, dst: g });
+                reqs.push(DirectReadReq { file_offset: loc.up_off, dst: u });
+                reqs.push(DirectReadReq { file_offset: loc.down_off, dst: d });
+            }
+            io_bytes += self.nvme_reader.read_batch(&mut reqs)?;
+            for (buf, &(_, l, e)) in bufs.iter().zip(chunk) {
+                let loc = layers[l].moe_expert_locs[e];
+                let (g, rest) = buf.split_at(loc.gate_bytes);
+                let (u, d) = rest.split_at(loc.up_bytes);
+                self.vram_exp_cache.preload_slot(&self.cuda, key_of(l, e), g, u, d, 0)?;
+            }
+        }
+        // Wait for the last uploads before any kernel reads the slots.
+        self.vram_exp_cache.begin_step(&self.cuda)?;
+
+        for chunk in ram_plan.chunks(WAVE_EXPERTS) {
+            let mut slots: Vec<usize> = Vec::with_capacity(chunk.len());
+            let mut reqs: Vec<DirectReadRaw> = Vec::with_capacity(chunk.len() * 3);
+            for &(_, l, e) in chunk.iter() {
+                let slot = self.ram_exp_cache.alloc_slot(key_of(l, e), &slots);
+                slots.push(slot);
+                let loc = layers[l].moe_expert_locs[e];
+                let (gp, gc, up, uc, dp, dc) = self.ram_exp_cache.slot_direct_raw_ptrs(slot);
+                reqs.push(DirectReadRaw { file_offset: loc.gate_off, raw_dst: gp, raw_cap: gc, exact_len: loc.gate_bytes });
+                reqs.push(DirectReadRaw { file_offset: loc.up_off, raw_dst: up, raw_cap: uc, exact_len: loc.up_bytes });
+                reqs.push(DirectReadRaw { file_offset: loc.down_off, raw_dst: dp, raw_cap: dc, exact_len: loc.down_bytes });
+            }
+            let (_, skips) = self.nvme_reader.submit_direct_wave(&reqs)?;
+            io_bytes += self.nvme_reader.finish_direct_wave()?;
+            for (i, &slot) in slots.iter().enumerate() {
+                self.ram_exp_cache.set_head_skips(slot, [skips[i * 3], skips[i * 3 + 1], skips[i * 3 + 2]]);
+            }
+        }
+
+        let (dt, gb) = (dur_s(t0.elapsed()), io_bytes as f64 / 1e9);
+        eprintln!(
+            "[warm] Preloaded {} VRAM + {} RAM of {} experts ({:.2} GB in {:.2}s = {:.2} GB/s)",
+            vram_plan.len(), ram_plan.len(), total, gb, dt, gb / dt.max(1e-6),
+        );
+        Ok(())
     }
 
     pub fn reset_cache(&mut self) -> Result<(), String> {
