@@ -1,4 +1,4 @@
-# FerrousLLM — Public 6-Part Roadmap
+# FerrousLLM — Public Roadmap
 
 **Current Release:** [`v0.4.0`](https://github.com/rohitrppatil9188/ferrous-llm/releases/tag/v0.4.0) (Windows & Linux x86-64, NVIDIA CUDA)  
 **Core Invariants:** 100% pure Rust (**0 external Cargo crates**) • Custom CUDA PTX 8.0 (`sm_75`) + AVX-512 VNNI / AVX2 • Strict 4 GB VRAM / 16 GB RAM safety • Every claimed model, quant, and speed number physically verified on real GGUFs.
@@ -7,20 +7,36 @@
 
 ---
 
-## 6-Part Progress Overview
+## Shipped (Done & Live in `v0.4.0`)
 
-| Phase | Status | Version / Milestone | Summary of Shipped & Planned Work |
-| :--- | :---: | :--- | :--- |
-| **Part 1 — Accuracy Parity, Bug Audit & Fair V2 Benchmarks** | **DONE** | [`v0.3.1`](https://github.com/rohitrppatil9188/ferrous-llm/releases/tag/v0.3.1) | Exact tokenizer parity vs `llama.cpp`, deterministic MoE routing, CPU/GPU `Q8_1` rounding parity, non-cumulative `repeat_penalty`, 48-task intelligence exam (`46/48` vs `43/48`, `12/12` live Python tests), and fair 47-config tuned `llama.cpp b13548` & fixed Ollama benchmarks ([BENCHMARKS_V2.md](BENCHMARKS_V2.md)). |
-| **Part 2 — OpenAI-Compatible Local Server** | **PLANNED** | [Milestone #1](https://github.com/rohitrppatil9188/ferrous-llm/milestone/1) | Zero-crate `ferrous-llm serve` HTTP/1.1 server, `/v1/chat/completions` with SSE streaming, KV/GDN prefix reuse, bounded request queue, drop-in Open WebUI / OpenAI SDK / Continue compatibility ([#3](https://github.com/rohitrppatil9188/ferrous-llm/issues/3), [#4](https://github.com/rohitrppatil9188/ferrous-llm/issues/4), [#5](https://github.com/rohitrppatil9188/ferrous-llm/issues/5)). |
-| **Part 3 — Low-VRAM I-Quants & Model Architecture Expansion** | **DONE** | [`v0.4.0`](https://github.com/rohitrppatil9188/ferrous-llm/releases/tag/v0.4.0) | All **11 new quantizations** (`IQ1_S`, `IQ1_M`, `IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ3_XXS`, `IQ3_S`, `IQ4_XS`, `IQ4_NL` + MoE CUDA kernels, `Q4_1`, `Q5_1` → **23 total**) and **5 new model families** (`gemma2`, `gemma3`, `phi3`/Phi-4, `qwen35`, `deepseek2` Absorbed & Unabsorbed MLA → **13 total architectures**), all real-GGUF verified vs `llama.cpp b13548` + `19/19` automated tests ([PROJECT_STATE.md](PROJECT_STATE.md)). |
-| **Part 4 — Cross-Platform Support** | **IN PROGRESS** *(Linux PR Done!)* | [PR #1](https://github.com/rohitrppatil9188/ferrous-llm/pull/1) + [Milestone #2](https://github.com/rohitrppatil9188/ferrous-llm/milestone/2) | **Shipped:** Native Linux x86-64 support (`O_DIRECT` async NVMe reader + `nvcc` auto-discovery) contributed in [PR #1](https://github.com/rohitrppatil9188/ferrous-llm/pull/1) by `@delandtj` (`38.8–40.9 T/s` on 25 GB Qwen3-30B `Q6_K` on RTX 4070 Linux). **Remaining:** Windows+Linux CI ([#6](https://github.com/rohitrppatil9188/ferrous-llm/issues/6)), prebuilt Linux releases & `io_uring`/swap profiling ([#7](https://github.com/rohitrppatil9188/ferrous-llm/issues/7)), CPU-only fallback without CUDA ([#8](https://github.com/rohitrppatil9188/ferrous-llm/issues/8)), and Vulkan Compute (AMD & Intel GPUs) + macOS Metal backend ([#19](https://github.com/rohitrppatil9188/ferrous-llm/issues/19)). |
-| **Part 5 — Pushing Performance & Memory Limits** | **PLANNED** | [Milestone #3](https://github.com/rohitrppatil9188/ferrous-llm/milestone/3) | Optimize dense I-quant CUDA kernels with 2-row warp-LUT fast paths (`3x+` target on `gemma-2-2b-IQ4_XS`) ([#9](https://github.com/rohitrppatil9188/ferrous-llm/issues/9)), prefill/TTFT & 3-tier MoE scheduling optimization ([#10](https://github.com/rohitrppatil9188/ferrous-llm/issues/10)), Gemma 4 (`gemma4`) architecture support ([#11](https://github.com/rohitrppatil9188/ferrous-llm/issues/11)), Qwen3.5-MoE (`qwen35moe`) sparse MoE support ([#17](https://github.com/rohitrppatil9188/ferrous-llm/issues/17)), and a dedicated Vision / Multimodal (`mmproj`) pipeline ([#18](https://github.com/rohitrppatil9188/ferrous-llm/issues/18)). |
-| **Part 6 — Reproducible Benchmarks & v1.0 Launch** | **PLANNED** | [Milestone #4](https://github.com/rohitrppatil9188/ferrous-llm/milestone/4) | Cross-platform one-command benchmark & parity harness ([#12](https://github.com/rohitrppatil9188/ferrous-llm/issues/12)) and automated tag-triggered Windows/Linux GitHub Releases + v1.0 launch packaging ([#13](https://github.com/rohitrppatil9188/ferrous-llm/issues/13)). |
+| Phase | Shipped In | What's Live Today |
+| :--- | :---: | :--- |
+| **Part 1 — Accuracy Parity, Bug Audit & Fair V2 Benchmarks** | [`v0.3.1`](https://github.com/rohitrppatil9188/ferrous-llm/releases/tag/v0.3.1) | Exact tokenizer parity vs `llama.cpp` (`170/170` across 10 real GGUFs), deterministic MoE routing (`BTreeMap`), CPU/GPU `Q8_1` rounding parity, non-cumulative `repeat_penalty`, 48-task intelligence exam (`46/48` vs `43/48`, `12/12` live Python tests), and fair 47-config tuned `llama.cpp b13548` & fixed Ollama benchmarks ([BENCHMARKS_V2.md](BENCHMARKS_V2.md)). |
+| **Part 3 — Low-VRAM I-Quants & Model Architecture Expansion** | [`v0.4.0`](https://github.com/rohitrppatil9188/ferrous-llm/releases/tag/v0.4.0) | All **11 new quantizations** (`IQ1_S`, `IQ1_M`, `IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ3_XXS`, `IQ3_S`, `IQ4_XS`, `IQ4_NL` + MoE CUDA kernels, `Q4_1`, `Q5_1` → **23 total**) and **5 new model families** (`gemma2`, `gemma3`, `phi3`/Phi-4, `qwen35`, `deepseek2` Absorbed & Unabsorbed MLA → **13 total architectures**), all real-GGUF verified vs `llama.cpp b13548` + `19/19` automated tests ([PROJECT_STATE.md](PROJECT_STATE.md)). |
+| **Part 4 (Foundation) — Native Linux x86-64 Support** | [PR #1](https://github.com/rohitrppatil9188/ferrous-llm/pull/1) + [`v0.4.0`](https://github.com/rohitrppatil9188/ferrous-llm/releases/tag/v0.4.0) | Native Linux x86-64 (`O_DIRECT` async NVMe reader, `mmap`/`munmap`, `nvcc` auto-discovery) contributed by **`@delandtj`** (`38.8–40.9 T/s` on 25 GB Qwen3-30B `Q6_K` on RTX 4070 Linux), hardened in `v0.4.0` with release-mode alignment checks and `O_DIRECT`-scoped partial-sector handling. |
 
 ---
 
-## Verified Completed Milestones
+## In Progress
+
+| Phase | Milestone | Active Work |
+| :--- | :---: | :--- |
+| **Part 4 — Cross-Platform Polish** | [Milestone #2](https://github.com/rohitrppatil9188/ferrous-llm/milestone/2) | Automated Windows + Linux GitHub Actions CI checks ([#6](https://github.com/rohitrppatil9188/ferrous-llm/issues/6)) and prebuilt Linux release binaries + `io_uring` / swap profiling ([#7](https://github.com/rohitrppatil9188/ferrous-llm/issues/7)). |
+
+---
+
+## Up Next (Planned)
+
+| Phase | Milestone | Planned Deliverables |
+| :--- | :---: | :--- |
+| **Part 2 — OpenAI-Compatible Local Server** | [Milestone #1](https://github.com/rohitrppatil9188/ferrous-llm/milestone/1) | Zero-crate `ferrous-llm serve` HTTP/1.1 server ([#3](https://github.com/rohitrppatil9188/ferrous-llm/issues/3)), `/v1/chat/completions` with SSE streaming ([#4](https://github.com/rohitrppatil9188/ferrous-llm/issues/4)), KV/GDN prefix reuse & bounded request queue for drop-in Open WebUI / OpenAI SDK / Continue support ([#5](https://github.com/rohitrppatil9188/ferrous-llm/issues/5)). |
+| **Part 4 — Non-NVIDIA Hardware Backends** | [Milestone #2](https://github.com/rohitrppatil9188/ferrous-llm/milestone/2) | CPU-only runtime fallback without an NVIDIA CUDA driver ([#8](https://github.com/rohitrppatil9188/ferrous-llm/issues/8)) and Vulkan Compute (AMD & Intel GPUs) + macOS Metal backend ([#19](https://github.com/rohitrppatil9188/ferrous-llm/issues/19)). |
+| **Part 5 — Pushing Performance, New Models & Vision** | [Milestone #3](https://github.com/rohitrppatil9188/ferrous-llm/milestone/3) | Optimize dense I-quant CUDA kernels with 2-row warp-LUT fast paths (`3x+` target on `gemma-2-2b-IQ4_XS`) ([#9](https://github.com/rohitrppatil9188/ferrous-llm/issues/9)), prefill/TTFT & 3-tier MoE scheduling optimization ([#10](https://github.com/rohitrppatil9188/ferrous-llm/issues/10)), Gemma 4 (`gemma4`) ([#11](https://github.com/rohitrppatil9188/ferrous-llm/issues/11)), Qwen3.5-MoE (`qwen35moe`) sparse MoE ([#17](https://github.com/rohitrppatil9188/ferrous-llm/issues/17)), and dedicated Vision / Multimodal (`mmproj`) pipeline ([#18](https://github.com/rohitrppatil9188/ferrous-llm/issues/18)). |
+| **Part 6 — Reproducible Benchmarks & v1.0 Launch** | [Milestone #4](https://github.com/rohitrppatil9188/ferrous-llm/milestone/4) | Cross-platform one-command benchmark & parity harness ([#12](https://github.com/rohitrppatil9188/ferrous-llm/issues/12)) and automated tag-triggered Windows/Linux GitHub Releases + v1.0 launch packaging ([#13](https://github.com/rohitrppatil9188/ferrous-llm/issues/13)). |
+
+---
+
+## Verified Completed Details
 
 ### Part 1 — Accuracy Parity & Fair V2 Benchmarks (`v0.3.1`, commit [`abc5fd5`](https://github.com/rohitrppatil9188/ferrous-llm/commit/abc5fd5))
 - **Exact Tokenizer & Chat-Template Parity:** `80/80` exact matches on Part 1 models (`170/170` total across 10 real GGUFs in `v0.4.0`), plus official `<think>` ON/OFF handling.
