@@ -85,7 +85,7 @@ Measured on Arch Linux (Ryzen AI 9 HX 370, btrfs on NVMe, `O_DIRECT`, 4 diverse 
 ### Option A — Prebuilt Windows Binary (Ready in 60 Seconds)
 
 **Step 1 — Download the prebuilt engine (`~3.2 MB`):**  
-Go to [**Releases → v0.4.0**](https://github.com/rohitrppatil9188/ferrous-llm/releases/tag/v0.4.0) and download **`ferrous-llm-v0.4.0-win-x64.exe`**.
+Go to [**Releases → v0.4.1**](https://github.com/rohitrppatil9188/ferrous-llm/releases/tag/v0.4.1) and download **`ferrous-llm-v0.4.1-win-x64.exe`**.
 
 **Step 2 — Download any supported GGUF model (examples):**
 ```powershell
@@ -104,13 +104,13 @@ curl.exe -L --progress-bar -o .\models\gemma-3-1b-it-Q4_K_M.gguf "https://huggin
 **Step 3 — Chat, Run, or Benchmark:**
 ```powershell
 # 1) Interactive live-streaming chat (recommended!)
-.\ferrous-llm-v0.4.0-win-x64.exe chat --model .\models\LFM2.5-8B-A1B-Q6_K.gguf --ctx 1024 --threads 6
+.\ferrous-llm-v0.4.1-win-x64.exe chat --model .\models\LFM2.5-8B-A1B-Q6_K.gguf --ctx 1024 --threads 6
 
 # 2) Single prompt
-.\ferrous-llm-v0.4.0-win-x64.exe run --model .\models\gemma-3-1b-it-Q4_K_M.gguf --prompt "Explain quantum computing simply." --chat --max-tokens 128 --ctx 1024 --threads 6
+.\ferrous-llm-v0.4.1-win-x64.exe run --model .\models\gemma-3-1b-it-Q4_K_M.gguf --prompt "Explain quantum computing simply." --chat --max-tokens 128 --ctx 1024 --threads 6
 
 # 3) Speed & memory telemetry benchmark
-.\ferrous-llm-v0.4.0-win-x64.exe bench --model .\models\LFM2.5-8B-A1B-Q6_K.gguf --max-tokens 64 --ctx 1024 --runs 3 --chat --threads 6
+.\ferrous-llm-v0.4.1-win-x64.exe bench --model .\models\LFM2.5-8B-A1B-Q6_K.gguf --max-tokens 64 --ctx 1024 --runs 3 --chat --threads 6
 ```
 
 *(In chat mode: `/think` toggles reasoning, `/stats` shows speed & cache hit rates, `/clear` resets chat while keeping experts warm in VRAM, `/exit` quits.)*
