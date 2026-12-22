@@ -1319,6 +1319,22 @@ impl Qwen4Model {
         Ok(())
     }
 
+    /// Q/K/V projections of `cur_q8` into `qkvz`, `attn_k` and `attn_v`. The fused kernel only reads Q8_0.
+    fn launch_qkv(&self, wq: &GpuWeight, wk: &GpuWeight, wv: &GpuWeight, q_dim: i32, kv_dim: i32, b_cnt: i32) -> Result<(), String> {
+        let (dim, stream, x) = (self.cfg.dim as i32, self.cuda.compute_stream, self.scratch.cur_q8.ptr);
+        let (q, k, v) = (self.scratch.qkvz.ptr, self.scratch.attn_k.ptr, self.scratch.attn_v.ptr);
+        if [wq, wk, wv].iter().all(|w| w.ty == GgmlType::Q8_0) {
+            return self.kernels.gemv_qkv_q8_0(
+                &self.cuda, wq.buf.ptr, wk.buf.ptr, wv.buf.ptr, 0, 0, 0,
+                x, q, k, v, q_dim, kv_dim, kv_dim, dim, b_cnt, stream,
+            );
+        }
+        for (w, out, rows) in [(wq, q, q_dim), (wk, k, kv_dim), (wv, v, kv_dim)] {
+            self.kernels.gemv(&self.cuda, w.ty, w.buf.ptr, 0, x, out, 0, rows, dim, b_cnt, false, stream)?;
+        }
+        Ok(())
+    }
+
     /// Run HC mix: res_hc [B, HC, D] -> cur [B, D], cur_q8 [B, D/32], optional inject [B, HC]
     fn launch_hc_mix(
         &self,
@@ -2295,11 +2311,7 @@ impl Qwen4Model {
                 let hd = self.cfg.head_dim as i32;
                 let q_full_dim = h * hd * 2; // 8192
                 let kv_dim = hkv * hd;       // 512
-                self.kernels.gemv_qkv_q8_0(
-                    &self.cuda, wq.buf.ptr, wk.buf.ptr, wv.buf.ptr, 0, 0, 0,
-                    self.scratch.cur_q8.ptr, self.scratch.qkvz.ptr, self.scratch.attn_k.ptr, self.scratch.attn_v.ptr,
-                    q_full_dim, kv_dim, kv_dim, dim as i32, b_i32, stream,
-                )?;
+                self.launch_qkv(wq, wk, wv, q_full_dim, kv_dim, b_i32)?;
                 let q_ptr = self.scratch.conv_out.ptr;
                 let gate_ptr = self.scratch.conv_out.ptr + (b_cnt * (h * hd) as usize * 4) as u64;
                 self.kernels.q4_q_gate_deinterleave(&self.cuda, self.scratch.qkvz.ptr, q_ptr, gate_ptr, h, hd, b_i32, stream)?;
@@ -2706,11 +2718,7 @@ impl Qwen4Model {
         let hd = self.cfg.head_dim as i32;
         let q_full_dim = h * hd * 2;
         let kv_dim = hkv * hd;
-        self.kernels.gemv_qkv_q8_0(
-            &self.cuda, wq.buf.ptr, wk.buf.ptr, wv.buf.ptr, 0, 0, 0,
-            self.scratch.cur_q8.ptr, self.scratch.qkvz.ptr, self.scratch.attn_k.ptr, self.scratch.attn_v.ptr,
-            q_full_dim, kv_dim, kv_dim, dim as i32, b_i32, stream,
-        )?;
+        self.launch_qkv(wq, wk, wv, q_full_dim, kv_dim, b_i32)?;
         let q_ptr = self.scratch.conv_out.ptr;
         let gate_ptr = self.scratch.conv_out.ptr + (b_cnt * (h * hd) as usize * 4) as u64;
         self.kernels.q4_q_gate_deinterleave(&self.cuda, self.scratch.qkvz.ptr, q_ptr, gate_ptr, h, hd, b_i32, stream)?;
