@@ -1651,7 +1651,8 @@ impl GpuKernels {
         mode: i32,
         stream: CuStream,
     ) -> Result<(), String> {
-        if head_dim <= 0 || head_dim > 256 || rope_dim < 0 || rope_dim > head_dim || n_q_heads <= 0 || n_kv_heads <= 0 || batch <= 0 {
+        // n_q_heads == 0 is valid: the Qwen4 MTP catch-up only updates the K/V cache.
+        if head_dim <= 0 || head_dim > 256 || rope_dim < 0 || rope_dim > head_dim || n_q_heads < 0 || n_kv_heads <= 0 || batch <= 0 {
             return Err(format!(
                 "qk_norm_rope_kv_update_f16 unsupported dims: head_dim={head_dim} (max 256), rope_dim={rope_dim}, n_q={n_q_heads}, n_kv={n_kv_heads}, batch={batch}"
             ));

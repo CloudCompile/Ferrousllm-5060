@@ -76,6 +76,7 @@ pub struct LoadOptions {
     pub ram_cache_mb: usize,   // 0 = auto (safe fraction of available system RAM)
     pub cpu_threads: usize,    // 0 = auto (6 physical cores / 12 threads tuned)
     pub max_batch: usize,      // max batch size for prefill / speculative verification (default 16)
+    pub decode_batch: usize,   // largest decode batch: 1, or 1 + spec_k with speculation (sizes the CUDA graph reserve)
     pub force_cpu_only: bool,
     pub preload: bool,         // pre-warm Tier 0/1 MoE caches sequentially at load (eliminates cold-start ramp!)
 }
@@ -88,6 +89,7 @@ impl Default for LoadOptions {
             ram_cache_mb: 0,
             cpu_threads: 0,
             max_batch: 16,
+            decode_batch: 1,
             force_cpu_only: false,
             preload: true,
         }

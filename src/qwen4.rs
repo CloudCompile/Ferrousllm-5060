@@ -1070,7 +1070,13 @@ impl Qwen4Model {
         // `VramExpertCache::new` gracefully steps down on cuMemAlloc failure; keep a 64 MiB live guard only
         // so desktop WDDM jitter doesn't collapse Tier-0 slots from ~203 down to ~13!
         let used_vram = cuda.allocated_bytes();
-        let live_free = cuda.mem_info().map(|(f, _)| f.saturating_sub(64 * 1024 * 1024)).unwrap_or(usize::MAX);
+        // Decode graphs are captured lazily, after this cache has taken the free VRAM, so reserve room for them.
+        // Measured (RTX 4070): ~0.29 MiB per trunk graph (layer x batch) and ~0.1 MiB per MoE graph
+        // (type pair x batch x 3 job sizes x 2 slots); the last term covers head, commit and MTP graphs.
+        let graph_batches = opts.decode_batch.clamp(1, 8);
+        let moe_type_pairs = layers.iter().map(|l| (l.moe_gate_ty, l.moe_down_ty)).collect::<std::collections::HashSet<_>>().len();
+        let graph_reserve = graph_batches * (cfg.n_layers * 300 + moe_type_pairs * 6 * 100 + 2048) * 1024;
+        let live_free = cuda.mem_info().map(|(f, _)| f.saturating_sub(64 * 1024 * 1024 + graph_reserve)).unwrap_or(usize::MAX);
         let rem_vram = vram_budget.saturating_sub(used_vram).min(live_free);
         let vram_exp_cache = VramExpertCache::new(
             &cuda,
@@ -1128,7 +1134,7 @@ impl Qwen4Model {
         let cal_ms = (dur_s(t_cal.elapsed()) * 1000.0).max(0.25);
         let p0_iters_per_ms = (cal_iters as f64 / cal_ms).clamp(15_000.0, 90_000.0);
 
-        Ok(Self {
+        let mut model = Self {
             gguf,
             cfg,
             tokenizer,
@@ -1173,7 +1179,103 @@ impl Qwen4Model {
             mtp_pre_graphs: HashMap::new(),
             mtp_post_graphs: HashMap::new(),
             mtp_kv_only_graphs: HashMap::new(),
-        })
+        };
+        if opts.preload {
+            model.prewarm_moe_caches()?;
+            eprintln!("[load] Total ready (with prewarm) in {:.2}s", dur_s(t0.elapsed()));
+        }
+        Ok(model)
+    }
+
+    /// Fill VRAM, then RAM, with the trunk experts at startup, best router prior (row L2 norm) first.
+    /// Skipped when under 70% of the experts fit: there, prompt prefill should pick the hot ones.
+    fn prewarm_moe_caches(&mut self) -> Result<(), String> {
+        const WAVE_EXPERTS: usize = crate::tiered::MAX_QD / 3;
+        let n_exp = self.cfg.n_experts;
+        let dim = self.cfg.dim;
+        let total = self.layers.len() * n_exp;
+        let v_slots = self.vram_exp_cache.num_slots;
+        let r_slots = self.ram_exp_cache.capacity_slots();
+        if (v_slots + r_slots) * 100 < total * 70 {
+            return Ok(());
+        }
+        let t0 = Instant::now();
+
+        // (rank within layer, layer, expert): sorting interleaves layers, so each gets an equal share.
+        let mut order: Vec<(usize, usize, usize)> = Vec::with_capacity(total);
+        let mut row = vec![0.0f32; dim];
+        for l in 0..self.layers.len() {
+            let info = self.gguf.tensor(&format!("blk.{l}.ffn_gate_inp.weight"))?;
+            let raw = self.gguf.tensor_bytes(info);
+            let rb = info.ggml_type.row_bytes(dim);
+            let mut scored: Vec<(f32, usize)> = (0..n_exp)
+                .map(|e| {
+                    dequantize_row(info.ggml_type, &raw[e * rb..(e + 1) * rb], &mut row);
+                    (row.iter().map(|v| v * v).sum(), e)
+                })
+                .collect();
+            scored.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
+            order.extend(scored.iter().enumerate().map(|(rank, &(_, e))| (rank, l, e)));
+        }
+        order.sort_unstable();
+        order.truncate(v_slots + r_slots);
+        let (vram_plan, ram_plan) = order.split_at_mut(v_slots.min(total));
+        // Read each tier in file order.
+        let layers = &self.layers;
+        let disk_off = |&(_, l, e): &(usize, usize, usize)| layers[l].moe_expert_locs[e].gate_off;
+        vram_plan.sort_unstable_by_key(disk_off);
+        ram_plan.sort_unstable_by_key(disk_off);
+        let key_of = |l: usize, e: usize| ExpertKey { layer: l as u16, expert: e as u16 };
+        let mut io_bytes = 0u64;
+
+        let mut bufs: Vec<Vec<u8>> = vec![Vec::new(); WAVE_EXPERTS];
+        for chunk in vram_plan.chunks(WAVE_EXPERTS) {
+            let mut reqs: Vec<DirectReadReq<'_>> = Vec::with_capacity(chunk.len() * 3);
+            for (buf, &(_, l, e)) in bufs.iter_mut().zip(chunk) {
+                let loc = layers[l].moe_expert_locs[e];
+                buf.resize(loc.total_bytes(), 0);
+                let (g, rest) = buf.split_at_mut(loc.gate_bytes);
+                let (u, d) = rest.split_at_mut(loc.up_bytes);
+                reqs.push(DirectReadReq { file_offset: loc.gate_off, dst: g });
+                reqs.push(DirectReadReq { file_offset: loc.up_off, dst: u });
+                reqs.push(DirectReadReq { file_offset: loc.down_off, dst: d });
+            }
+            io_bytes += self.nvme_reader.read_batch(&mut reqs)?;
+            for (buf, &(_, l, e)) in bufs.iter().zip(chunk) {
+                let loc = layers[l].moe_expert_locs[e];
+                let (g, rest) = buf.split_at(loc.gate_bytes);
+                let (u, d) = rest.split_at(loc.up_bytes);
+                self.vram_exp_cache.preload_slot(&self.cuda, key_of(l, e), g, u, d, 0)?;
+            }
+        }
+        // Wait for the last uploads before any kernel reads the slots.
+        self.vram_exp_cache.begin_step(&self.cuda)?;
+
+        for chunk in ram_plan.chunks(WAVE_EXPERTS) {
+            let mut slots: Vec<usize> = Vec::with_capacity(chunk.len());
+            let mut reqs: Vec<DirectReadRaw> = Vec::with_capacity(chunk.len() * 3);
+            for &(_, l, e) in chunk.iter() {
+                let slot = self.ram_exp_cache.alloc_slot(key_of(l, e), &slots);
+                slots.push(slot);
+                let loc = layers[l].moe_expert_locs[e];
+                let (gp, gc, up, uc, dp, dc) = self.ram_exp_cache.slot_direct_raw_ptrs(slot);
+                reqs.push(DirectReadRaw { file_offset: loc.gate_off, raw_dst: gp, raw_cap: gc, exact_len: loc.gate_bytes });
+                reqs.push(DirectReadRaw { file_offset: loc.up_off, raw_dst: up, raw_cap: uc, exact_len: loc.up_bytes });
+                reqs.push(DirectReadRaw { file_offset: loc.down_off, raw_dst: dp, raw_cap: dc, exact_len: loc.down_bytes });
+            }
+            let (_, skips) = self.nvme_reader.submit_direct_wave(&reqs)?;
+            io_bytes += self.nvme_reader.finish_direct_wave()?;
+            for (i, &slot) in slots.iter().enumerate() {
+                self.ram_exp_cache.set_head_skips(slot, [skips[i * 3], skips[i * 3 + 1], skips[i * 3 + 2]]);
+            }
+        }
+
+        let (dt, gb) = (dur_s(t0.elapsed()), io_bytes as f64 / 1e9);
+        eprintln!(
+            "[warm] Preloaded {} VRAM + {} RAM of {} experts ({:.2} GB in {:.2}s = {:.2} GB/s)",
+            vram_plan.len(), ram_plan.len(), total, gb, dt, gb / dt.max(1e-6),
+        );
+        Ok(())
     }
 
     pub fn reset_cache(&mut self) -> Result<(), String> {
@@ -1219,6 +1321,22 @@ impl Qwen4Model {
                 }
                 self.tok_emb_cache.insert(tid, dec);
             }
+        }
+        Ok(())
+    }
+
+    /// Q/K/V projections of `cur_q8` into `qkvz`, `attn_k` and `attn_v`. The fused kernel only reads Q8_0.
+    fn launch_qkv(&self, wq: &GpuWeight, wk: &GpuWeight, wv: &GpuWeight, q_dim: i32, kv_dim: i32, b_cnt: i32) -> Result<(), String> {
+        let (dim, stream, x) = (self.cfg.dim as i32, self.cuda.compute_stream, self.scratch.cur_q8.ptr);
+        let (q, k, v) = (self.scratch.qkvz.ptr, self.scratch.attn_k.ptr, self.scratch.attn_v.ptr);
+        if [wq, wk, wv].iter().all(|w| w.ty == GgmlType::Q8_0) {
+            return self.kernels.gemv_qkv_q8_0(
+                &self.cuda, wq.buf.ptr, wk.buf.ptr, wv.buf.ptr, 0, 0, 0,
+                x, q, k, v, q_dim, kv_dim, kv_dim, dim, b_cnt, stream,
+            );
+        }
+        for (w, out, rows) in [(wq, q, q_dim), (wk, k, kv_dim), (wv, v, kv_dim)] {
+            self.kernels.gemv(&self.cuda, w.ty, w.buf.ptr, 0, x, out, 0, rows, dim, b_cnt, false, stream)?;
         }
         Ok(())
     }
@@ -2146,8 +2264,12 @@ impl Qwen4Model {
         if self.cfg.ple_layer == Some(il) {
             if let Some(ref pw) = self.ple_weights {
                 self.cuda.h2d_async(self.scratch.ple_emb.ptr, self.scratch.h_ple_emb.ptr, b_cnt * dim * 4, stream)?;
-                self.kernels.gemv(&self.cuda, pw.key.ty, pw.key.buf.ptr, self.scratch.ple_emb.ptr, 0, self.scratch.ple_key_out.ptr, 0, (hc * dim) as i32, dim as i32, b_i32, false, stream)?;
-                self.kernels.gemv(&self.cuda, pw.value.ty, pw.value.buf.ptr, self.scratch.ple_emb.ptr, 0, self.scratch.ple_val_out.ptr, 0, dim as i32, dim as i32, b_i32, false, stream)?;
+                // Quantized key/value weights take a Q8_1 input. `cur_q8` is free here: the HC mix below rewrites it.
+                if pw.key.ty.uses_q8_1_gpu() || pw.value.ty.uses_q8_1_gpu() {
+                    self.kernels.quantize_q8_1(&self.cuda, self.scratch.ple_emb.ptr, self.scratch.cur_q8.ptr, dim as i32, b_i32, stream)?;
+                }
+                self.kernels.gemv(&self.cuda, pw.key.ty, pw.key.buf.ptr, self.scratch.ple_emb.ptr, self.scratch.cur_q8.ptr, self.scratch.ple_key_out.ptr, 0, (hc * dim) as i32, dim as i32, b_i32, false, stream)?;
+                self.kernels.gemv(&self.cuda, pw.value.ty, pw.value.buf.ptr, self.scratch.ple_emb.ptr, self.scratch.cur_q8.ptr, self.scratch.ple_val_out.ptr, 0, dim as i32, dim as i32, b_i32, false, stream)?;
                 self.kernels.q4_ple_gate_norm(
                     &self.cuda, self.scratch.ple_key_out.ptr, self.scratch.res_hc.ptr, self.scratch.ple_val_out.ptr,
                     pw.norm_key.ptr, pw.norm_query.ptr, pw.norm_conv.ptr,
@@ -2195,11 +2317,7 @@ impl Qwen4Model {
                 let hd = self.cfg.head_dim as i32;
                 let q_full_dim = h * hd * 2; // 8192
                 let kv_dim = hkv * hd;       // 512
-                self.kernels.gemv_qkv_q8_0(
-                    &self.cuda, wq.buf.ptr, wk.buf.ptr, wv.buf.ptr, 0, 0, 0,
-                    self.scratch.cur_q8.ptr, self.scratch.qkvz.ptr, self.scratch.attn_k.ptr, self.scratch.attn_v.ptr,
-                    q_full_dim, kv_dim, kv_dim, dim as i32, b_i32, stream,
-                )?;
+                self.launch_qkv(wq, wk, wv, q_full_dim, kv_dim, b_i32)?;
                 let q_ptr = self.scratch.conv_out.ptr;
                 let gate_ptr = self.scratch.conv_out.ptr + (b_cnt * (h * hd) as usize * 4) as u64;
                 self.kernels.q4_q_gate_deinterleave(&self.cuda, self.scratch.qkvz.ptr, q_ptr, gate_ptr, h, hd, b_i32, stream)?;
@@ -2606,11 +2724,7 @@ impl Qwen4Model {
         let hd = self.cfg.head_dim as i32;
         let q_full_dim = h * hd * 2;
         let kv_dim = hkv * hd;
-        self.kernels.gemv_qkv_q8_0(
-            &self.cuda, wq.buf.ptr, wk.buf.ptr, wv.buf.ptr, 0, 0, 0,
-            self.scratch.cur_q8.ptr, self.scratch.qkvz.ptr, self.scratch.attn_k.ptr, self.scratch.attn_v.ptr,
-            q_full_dim, kv_dim, kv_dim, dim as i32, b_i32, stream,
-        )?;
+        self.launch_qkv(wq, wk, wv, q_full_dim, kv_dim, b_i32)?;
         let q_ptr = self.scratch.conv_out.ptr;
         let gate_ptr = self.scratch.conv_out.ptr + (b_cnt * (h * hd) as usize * 4) as u64;
         self.kernels.q4_q_gate_deinterleave(&self.cuda, self.scratch.qkvz.ptr, q_ptr, gate_ptr, h, hd, b_i32, stream)?;
