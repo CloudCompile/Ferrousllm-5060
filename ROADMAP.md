@@ -3,7 +3,7 @@
 **Current Release:** [`v0.4.0`](https://github.com/rohitrppatil9188/ferrous-llm/releases/tag/v0.4.0) (Windows & Linux x86-64, NVIDIA CUDA)  
 **Core Invariants:** 100% pure Rust (**0 external Cargo crates**) • Custom CUDA PTX 8.0 (`sm_75`) + AVX-512 VNNI / AVX2 • Strict 4 GB VRAM / 16 GB RAM safety • Every claimed model, quant, and speed number physically verified on real GGUFs.
 
-**Live Trackers:** [GitHub Milestones](https://github.com/rohitrppatil9188/ferrous-llm/milestones) • [Open Roadmap Issues](https://github.com/rohitrppatil9188/ferrous-llm/issues?q=is%3Aissue+is%3Aopen+label%3Aroadmap) • [GitHub Projects](https://github.com/rohitrppatil9188/ferrous-llm/projects) • [Roadmap Discussion (#14)](https://github.com/rohitrppatil9188/ferrous-llm/discussions/14)
+**Live Trackers:** [**FerrousLLM Roadmap Project Board**](https://github.com/users/rohitrppatil9188/projects/1) • [GitHub Milestones](https://github.com/rohitrppatil9188/ferrous-llm/milestones) • [Open Roadmap Issues](https://github.com/rohitrppatil9188/ferrous-llm/issues?q=is%3Aissue+is%3Aopen+label%3Aroadmap) • [Roadmap Discussion (#14)](https://github.com/rohitrppatil9188/ferrous-llm/discussions/14)
 
 ---
 

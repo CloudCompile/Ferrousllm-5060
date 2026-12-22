@@ -191,7 +191,7 @@ We never claim support for an architecture or quantization until a real GGUF is 
 
 FerrousLLM is developed openly along a **6-Part Public Roadmap** (Parts 1 & 3 shipped, Part 4 Linux port shipped via [PR #1](https://github.com/rohitrppatil9188/ferrous-llm/pull/1) by `@delandtj`; Part 2 OpenAI-compatible `serve` mode, Part 4 CI/polish, Part 5 dense I-quant/TTFT optimization, and Part 6 reproducible benchmarks & v1.0 launch up next):
 
-- **Full Roadmap:** [ROADMAP.md](ROADMAP.md) • [Milestones](https://github.com/rohitrppatil9188/ferrous-llm/milestones) • [GitHub Projects](https://github.com/rohitrppatil9188/ferrous-llm/projects)
+- **Full Roadmap:** [ROADMAP.md](ROADMAP.md) • [**Live Project Board**](https://github.com/users/rohitrppatil9188/projects/1) • [Milestones](https://github.com/rohitrppatil9188/ferrous-llm/milestones)
 - **Community Discussions:** [Roadmap Announcement (#14)](https://github.com/rohitrppatil9188/ferrous-llm/discussions/14) • [Share Your GPU/RAM Benchmarks (#15)](https://github.com/rohitrppatil9188/ferrous-llm/discussions/15) • [Feature & Model Votes (#16)](https://github.com/rohitrppatil9188/ferrous-llm/discussions/16)
 - **Contribute:** Browse open [`roadmap`](https://github.com/rohitrppatil9188/ferrous-llm/labels/roadmap) or [`good first issue`](https://github.com/rohitrppatil9188/ferrous-llm/labels/good%20first%20issue) tickets and check [CONTRIBUTING.md](CONTRIBUTING.md).
 
