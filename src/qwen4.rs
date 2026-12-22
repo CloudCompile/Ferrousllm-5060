@@ -1070,7 +1070,13 @@ impl Qwen4Model {
         // `VramExpertCache::new` gracefully steps down on cuMemAlloc failure; keep a 64 MiB live guard only
         // so desktop WDDM jitter doesn't collapse Tier-0 slots from ~203 down to ~13!
         let used_vram = cuda.allocated_bytes();
-        let live_free = cuda.mem_info().map(|(f, _)| f.saturating_sub(64 * 1024 * 1024)).unwrap_or(usize::MAX);
+        // Decode graphs are captured lazily, after this cache has taken the free VRAM, so reserve room for them.
+        // Measured (RTX 4070): ~0.29 MiB per trunk graph (layer x batch) and ~0.1 MiB per MoE graph
+        // (type pair x batch x 3 job sizes x 2 slots); the last term covers head, commit and MTP graphs.
+        let graph_batches = opts.decode_batch.clamp(1, 8);
+        let moe_type_pairs = layers.iter().map(|l| (l.moe_gate_ty, l.moe_down_ty)).collect::<std::collections::HashSet<_>>().len();
+        let graph_reserve = graph_batches * (cfg.n_layers * 300 + moe_type_pairs * 6 * 100 + 2048) * 1024;
+        let live_free = cuda.mem_info().map(|(f, _)| f.saturating_sub(64 * 1024 * 1024 + graph_reserve)).unwrap_or(usize::MAX);
         let rem_vram = vram_budget.saturating_sub(used_vram).min(live_free);
         let vram_exp_cache = VramExpertCache::new(
             &cuda,

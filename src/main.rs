@@ -412,6 +412,7 @@ fn run_main() -> Result<(), String> {
             ram_cache_mb: cli.ram_mb,
             cpu_threads: cli.threads,
             max_batch: if cli.max_batch > 0 { cli.max_batch } else { 8 },
+            decode_batch: if matches!(spec_mode, SpecMode::None) { 1 } else { cli.spec_k + 1 },
             force_cpu_only: cli.cpu_only,
             preload: cli.preload,
         };
@@ -611,6 +612,7 @@ fn run_main() -> Result<(), String> {
             ram_cache_mb: cli.ram_mb,
             cpu_threads: cli.threads,
             max_batch: if cli.max_batch > 0 { cli.max_batch } else { 16 },
+            decode_batch: if matches!(spec_mode, SpecMode::None) { 1 } else { cli.spec_k + 1 },
             force_cpu_only: cli.cpu_only,
             preload: cli.preload,
         };
@@ -847,6 +849,7 @@ fn run_main() -> Result<(), String> {
             ram_cache_mb: cli.ram_mb,
             cpu_threads: cli.threads,
             max_batch: if cli.max_batch > 0 { cli.max_batch } else { (cli.spec_k + 2).max(8) },
+            decode_batch: if matches!(spec_mode, SpecMode::None) { 1 } else { cli.spec_k + 1 },
             force_cpu_only: cli.cpu_only,
             preload: cli.preload,
         };
@@ -1143,6 +1146,7 @@ fn run_main() -> Result<(), String> {
             ram_cache_mb: 512,
             cpu_threads: cli.threads,
             max_batch: 16,
+            decode_batch: 1,
             force_cpu_only: false,
             preload: false,
         };
@@ -1158,6 +1162,7 @@ fn run_main() -> Result<(), String> {
         ram_cache_mb: cli.ram_mb,
         cpu_threads: cli.threads,
         max_batch: if cli.max_batch > 0 { cli.max_batch } else { (cli.spec_k + 2).max(16) },
+        decode_batch: if matches!(spec_mode, SpecMode::None) { 1 } else { cli.spec_k + 1 },
         force_cpu_only: cli.cpu_only,
         preload: cli.preload,
     };
