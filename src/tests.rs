@@ -2235,7 +2235,9 @@ fn test_gemma2_gemma3_and_phi4_cuda_primitives() {
             let rv = 30.0 * ((x[i] * s) / 30.0).tanh();
             max_err = max_err.max((rv - got[i]).abs());
         }
-        assert!(max_err < 1e-4, "vec_scale + logit_softcap err={max_err}");
+        // CUDA 12.8+/13.x --use_fast_math lowers tanhf() to hardware tanh.approx.f32 (~2^-17 abs err,
+        // so cap=30.0 scales error up to ~0.00023, still < 1.7e-5 relative to cap=30.0).
+        assert!(max_err < 5e-4, "vec_scale + logit_softcap err={max_err}");
     }
 
     // 2. GeGLU (Gemma 2 / Gemma 3 tanh-approx GELU * up) + geglu_and_q8_1
@@ -2903,4 +2905,92 @@ fn test_new_quants_independent_bit_vectors() {
         }
     }
     eprintln!("  [Independent Quant Bit-Vector Reference Checks] 5/5 PASS");
+}
+
+#[test]
+fn test_qk_norm_rope_kv_update_zero_q_heads_mtp_catchup() {
+    // Regression test for Qwen4 MTP KV-only catchup (`n_q_heads == 0, q == 0, q_norm_w == 0`).
+    let cuda = Arc::new(CudaContext::new(0).expect("CUDA init failed"));
+    let kernels = Arc::new(GpuKernels::load(&cuda).expect("PTX load failed"));
+    let stream = cuda.compute_stream;
+    let mut seed = 0x4D54_5030_u64;
+
+    let b = 3usize;
+    let n_kv = 2usize;
+    let hd = 128usize;
+    let rdim = 64usize;
+    let max_seq = 32usize;
+    let start_pos = 5usize;
+    let eps = 1e-6f32;
+    let freq_base = 10_000_000.0f32;
+
+    let k_in: Vec<f32> = (0..b * n_kv * hd).map(|_| pseudo_rng(&mut seed)).collect();
+    let v_in: Vec<f32> = (0..b * n_kv * hd).map(|_| pseudo_rng(&mut seed)).collect();
+    let k_norm: Vec<f32> = (0..hd).map(|_| 0.8 + 0.4 * pseudo_rng(&mut seed)).collect();
+
+    let d_k = GpuBuf::from_f32(&cuda, &k_in).unwrap();
+    let d_v = GpuBuf::from_f32(&cuda, &v_in).unwrap();
+    let d_kn = GpuBuf::from_f32(&cuda, &k_norm).unwrap();
+    let d_kc = GpuBuf::alloc(&cuda, max_seq * n_kv * hd * 2).unwrap();
+    let d_vc = GpuBuf::alloc(&cuda, max_seq * n_kv * hd * 2).unwrap();
+    cuda.memset_zero(d_kc.ptr, d_kc.bytes).unwrap();
+    cuda.memset_zero(d_vc.ptr, d_vc.bytes).unwrap();
+
+    // Must allow n_q_heads == 0 without touching q=0 or q_norm_w=0, and reject negative n_q_heads.
+    assert!(
+        kernels.qk_norm_rope_kv_update_f16(
+            &cuda, 0, d_k.ptr, d_v.ptr, 0, d_kn.ptr, d_kc.ptr, d_vc.ptr,
+            -1, n_kv as i32, hd as i32, rdim as i32, eps,
+            start_pos as i32, 0, max_seq as i32, b as i32,
+            freq_base, 1.0, 0.0, 1.0, 32.0, 1.0, 0, 0, stream,
+        ).is_err(),
+        "Negative n_q_heads must be rejected"
+    );
+
+    kernels.qk_norm_rope_kv_update_f16(
+        &cuda, 0, d_k.ptr, d_v.ptr, 0, d_kn.ptr, d_kc.ptr, d_vc.ptr,
+        0, n_kv as i32, hd as i32, rdim as i32, eps,
+        start_pos as i32, 0, max_seq as i32, b as i32,
+        freq_base, 1.0, 0.0, 1.0, 32.0, 1.0, 0, 0, stream,
+    ).expect("n_q_heads == 0 MTP KV-only catchup must succeed");
+    cuda.sync_stream(stream).unwrap();
+
+    let mut kc_got = vec![0u16; max_seq * n_kv * hd];
+    let mut vc_got = vec![0u16; max_seq * n_kv * hd];
+    cuda.d2h(unsafe { std::slice::from_raw_parts_mut(kc_got.as_mut_ptr() as *mut u8, kc_got.len() * 2) }, d_kc.ptr).unwrap();
+    cuda.d2h(unsafe { std::slice::from_raw_parts_mut(vc_got.as_mut_ptr() as *mut u8, vc_got.len() * 2) }, d_vc.ptr).unwrap();
+
+    let mut max_k_err = 0.0f32;
+    let mut max_v_err = 0.0f32;
+    for bi in 0..b {
+        let pos = start_pos + bi;
+        for kh in 0..n_kv {
+            let src = (bi * n_kv + kh) * hd;
+            let dst = (pos * n_kv + kh) * hd;
+            let ss: f32 = k_in[src..src + hd].iter().map(|v| v * v).sum();
+            let inv = 1.0 / (ss / hd as f32 + eps).sqrt();
+            let mut kn = vec![0.0f32; hd];
+            for d in 0..hd {
+                kn[d] = k_in[src + d] * inv * k_norm[d];
+            }
+            let half_r = rdim / 2;
+            for i in 0..half_r {
+                let inv_f = 1.0 / freq_base.powf((2 * i) as f32 / rdim as f32);
+                let (s, c) = ((pos as f32) * inv_f).sin_cos();
+                let x0 = kn[i];
+                let x1 = kn[i + half_r];
+                kn[i] = x0 * c - x1 * s;
+                kn[i + half_r] = x0 * s + x1 * c;
+            }
+            for d in 0..hd {
+                let got_k = crate::quant::f16_to_f32(kc_got[dst + d]);
+                let got_v = crate::quant::f16_to_f32(vc_got[dst + d]);
+                max_k_err = max_k_err.max((got_k - kn[d]).abs());
+                max_v_err = max_v_err.max((got_v - v_in[src + d]).abs());
+            }
+        }
+    }
+    assert!(max_k_err < 3e-3, "MTP KV-only K cache err={max_k_err}");
+    assert!(max_v_err < 2e-3, "MTP KV-only V cache err={max_v_err}");
+    eprintln!("  [Qwen4 MTP KV-Only Catchup (n_q_heads=0)] max_k_err={max_k_err:.6} max_v_err={max_v_err:.6} PASS");
 }
