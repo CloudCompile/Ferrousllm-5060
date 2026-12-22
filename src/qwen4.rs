@@ -2146,8 +2146,12 @@ impl Qwen4Model {
         if self.cfg.ple_layer == Some(il) {
             if let Some(ref pw) = self.ple_weights {
                 self.cuda.h2d_async(self.scratch.ple_emb.ptr, self.scratch.h_ple_emb.ptr, b_cnt * dim * 4, stream)?;
-                self.kernels.gemv(&self.cuda, pw.key.ty, pw.key.buf.ptr, self.scratch.ple_emb.ptr, 0, self.scratch.ple_key_out.ptr, 0, (hc * dim) as i32, dim as i32, b_i32, false, stream)?;
-                self.kernels.gemv(&self.cuda, pw.value.ty, pw.value.buf.ptr, self.scratch.ple_emb.ptr, 0, self.scratch.ple_val_out.ptr, 0, dim as i32, dim as i32, b_i32, false, stream)?;
+                // Quantized key/value weights take a Q8_1 input. `cur_q8` is free here: the HC mix below rewrites it.
+                if pw.key.ty.uses_q8_1_gpu() || pw.value.ty.uses_q8_1_gpu() {
+                    self.kernels.quantize_q8_1(&self.cuda, self.scratch.ple_emb.ptr, self.scratch.cur_q8.ptr, dim as i32, b_i32, stream)?;
+                }
+                self.kernels.gemv(&self.cuda, pw.key.ty, pw.key.buf.ptr, self.scratch.ple_emb.ptr, self.scratch.cur_q8.ptr, self.scratch.ple_key_out.ptr, 0, (hc * dim) as i32, dim as i32, b_i32, false, stream)?;
+                self.kernels.gemv(&self.cuda, pw.value.ty, pw.value.buf.ptr, self.scratch.ple_emb.ptr, self.scratch.cur_q8.ptr, self.scratch.ple_val_out.ptr, 0, dim as i32, dim as i32, b_i32, false, stream)?;
                 self.kernels.q4_ple_gate_norm(
                     &self.cuda, self.scratch.ple_key_out.ptr, self.scratch.res_hc.ptr, self.scratch.ple_val_out.ptr,
                     pw.norm_key.ptr, pw.norm_query.ptr, pw.norm_conv.ptr,
