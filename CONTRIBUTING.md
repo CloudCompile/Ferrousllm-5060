@@ -17,33 +17,32 @@ Before opening a Pull Request, please keep these core project principles in mind
 
 ## High-Impact Areas Looking for Contributions
 
-- **New Model Architectures:** Gemma 2/3, Phi-3/4, DeepSeek-V3 (MLA), Qwen3.5/3.8 hybrid-dense, Vision/Multimodal models.
-- **Additional GGUF Quantizations:** I-quants (`IQ1`, `IQ2`, `IQ3`, `IQ4_XS` / `IQ4_NL`) and legacy `Q4_1` / `Q5_1`.
-- **Cross-Platform Support:** Linux port (`libcuda.so` + `O_DIRECT` / `io_uring` async Direct I/O) and CPU-only fallback mode.
-- **Hardware Benchmarks:** Real-world `bench` reports on RTX 20xx, 30xx, 40xx, and 50xx GPUs using our [GPU Benchmark Issue Template](.github/ISSUE_TEMPLATE/gpu_benchmark.md).
+- **New Model Architectures:** Gemma 4 (`gemma4`), `qwen35moe`, Vision/Multimodal (`mmproj` CLIP/SigLIP/Qwen-VL).
+- **Kernel Optimizations:** 2-row / warp-register LUT fast paths for dense I-quants (`IQ4_XS`, `IQ3_XXS`, `IQ2_XXS`), Linux `io_uring` async path.
+- **Cross-Platform Expansion:** Vulkan Compute / AMD & Intel GPU support, macOS / Apple Silicon Metal, CPU-only fallback without NVIDIA driver.
+- **Hardware Benchmarks:** Real-world `bench` reports on RTX 20xx, 30xx, 40xx, and 50xx GPUs (Windows & Linux) using our [GPU Benchmark Issue Template](.github/ISSUE_TEMPLATE/gpu_benchmark.md).
 
 ---
 
-## Local Development Setup (Windows x64)
+## Local Development Setup (Windows x64 & Linux x86-64)
 
 ### Prerequisites
 - [Rust](https://rustup.rs/) (`rustc >= 1.85`, edition 2024)
-- Visual Studio C++ Build Tools (MSVC)
-- [NVIDIA CUDA Toolkit](https://developer.nvidia.com/cuda-downloads) (`nvcc` in `CUDA_PATH` or `PATH`)
+- **Windows:** Visual Studio C++ Build Tools (MSVC) + [NVIDIA CUDA Toolkit](https://developer.nvidia.com/cuda-downloads) (`nvcc` in `CUDA_PATH` or `PATH`)
+- **Linux:** Standard C/C++ toolchain + NVIDIA CUDA Toolkit (`nvcc` auto-discovered via `CUDA_PATH`, `/opt/cuda`, `/usr/local/cuda`, or `PATH`)
 
 ### Build & Run Tests
 
-```powershell
+```bash
 # Build optimized release binary (universal sm_75 PTX by default)
 cargo build --release
 
 # Optional: compile specifically for your local GPU architecture
-# $env:FERROUS_CUDA_ARCH = "sm_86"   # RTX 30xx
-# $env:FERROUS_CUDA_ARCH = "sm_89"   # RTX 40xx
-# $env:FERROUS_CUDA_ARCH = "sm_120"  # RTX 50xx
-# cargo build --release
+# FERROUS_CUDA_ARCH=sm_86 cargo build --release   # RTX 30xx
+# FERROUS_CUDA_ARCH=sm_89 cargo build --release   # RTX 40xx
+# FERROUS_CUDA_ARCH=sm_120 cargo build --release  # RTX 50xx
 
-# Run the full GPU + CPU mathematical verification suite (9 unit tests)
+# Run the full GPU + CPU mathematical, tokenizer & hardening test suite (19 unit tests; +2 Unix direct-I/O tests on Linux)
 cargo test --release -- --nocapture
 ```
 

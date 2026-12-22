@@ -1,13 +1,16 @@
 #![allow(dead_code)]
 mod cuda;
+mod deepseek;
 mod dflash2;
 #[cfg(unix)]
 mod direct_io_unix;
 mod gguf;
 mod gpu_ops;
+mod iq_tables;
 mod model;
 mod profiler;
 mod quant;
+mod qwen35;
 mod qwen4;
 mod sampler;
 mod spec;
@@ -384,11 +387,459 @@ fn run_main() -> Result<(), String> {
         other => return Err(format!("Unknown --spec mode: {other} (expected none|ngram|draft|mtp|dflash2)")),
     };
 
-    // Detect Qwen4 (`qwen4exp`) architecture early and dispatch to dedicated Qwen4Model engine!
+    // Detect mmproj/vision projectors and dedicated architectures (`deepseek2`, `qwen35`, `qwen4exp`) early!
     let peek_arch = {
         let g = GgufFile::open(&cli.model)?;
-        g.arch().to_string()
+        let arch_str = g.arch().to_string();
+        if g.get_str("general.type") == Some("mmproj") || arch_str == "clip" {
+            return Err(format!(
+                "Unsupported GGUF: '{}' is a vision/multimodal projector (general.architecture = '{}', general.type = '{}'). \
+                 Multimodal vision projectors (mmproj/CLIP/SigLIP) require a separate vision encoder pipeline and are planned for a dedicated milestone; \
+                 please load the companion text language model GGUF instead.",
+                g.path.file_name().unwrap_or_default().to_string_lossy(),
+                arch_str,
+                g.get_str("general.type").unwrap_or("unknown")
+            ));
+        }
+        arch_str
     };
+
+    // Detect DeepSeek-V2 / V3 / R1 / Moonlight (`deepseek2`) MLA + MoE architecture early!
+    if peek_arch == "deepseek2" {
+        let t_opts = LoadOptions {
+            max_ctx: cli.ctx,
+            vram_budget_mb: cli.vram_mb,
+            ram_cache_mb: cli.ram_mb,
+            cpu_threads: cli.threads,
+            max_batch: if cli.max_batch > 0 { cli.max_batch } else { 8 },
+            force_cpu_only: cli.cpu_only,
+            preload: cli.preload,
+        };
+        let mut ds = deepseek::DeepSeekModel::load(&cli.model, Arc::clone(&cuda), Arc::clone(&kernels), &t_opts)?;
+        let prompt_tokens = if let Some(ref csv) = cli.tokens_csv {
+            parse_tokens_csv(csv)?
+        } else {
+            let formatted = if cli.chat {
+                ds.tokenizer.format_chat_ex(&cli.prompt, cli.system.as_deref(), cli.think)
+            } else {
+                cli.prompt.clone()
+            };
+            ds.tokenizer.encode(&formatted, if cli.no_bos { Some(false) } else { None })
+        };
+        let sampler_cfg = SamplerConfig {
+            temperature: cli.temp,
+            top_k: cli.top_k,
+            top_p: cli.top_p,
+            repeat_penalty: cli.repeat_penalty,
+            repeat_last_n: 64,
+            seed: cli.seed,
+        };
+        match cli.cmd.as_str() {
+            "logits" => {
+                if prompt_tokens.is_empty() {
+                    return Err("Empty prompt for logits subcommand".into());
+                }
+                ds.reset_cache()?;
+                let mut stats = RunStats::default();
+                let max_b = if cli.max_batch > 0 { cli.max_batch } else { 8 };
+                let mut idx = 0usize;
+                while idx < prompt_tokens.len() {
+                    let end = (idx + max_b).min(prompt_tokens.len());
+                    ds.forward_tokens(&prompt_tokens[idx..end], &mut stats)?;
+                    idx = end;
+                }
+                let logits: Vec<f32> = ds.logits_row_mut().to_vec();
+                print_top_logits(&logits, &ds.tokenizer, 10);
+                return Ok(());
+            }
+            "run" => {
+                let mut sampler = Sampler::new(sampler_cfg);
+                let mut printer = StreamPrinter::new();
+                let (_toks, stats) = ds.generate(&prompt_tokens, cli.max_tokens, &mut sampler, |tok, tkr| {
+                    printer.push_token(tok, tkr);
+                })?;
+                printer.finish();
+                stats.print_summary(false);
+                return Ok(());
+            }
+            "profile" => {
+                let mut sampler = Sampler::new(sampler_cfg);
+                let (toks, stats) = ds.generate(&prompt_tokens, cli.max_tokens, &mut sampler, |_, _| {})?;
+                println!("{}", ds.tokenizer.decode(&toks));
+                stats.print_summary(true);
+                return Ok(());
+            }
+            "bench" => {
+                if let Some(ref pf) = cli.prompts_file {
+                    let prompts = load_prompt_lines(pf)?;
+                    let mut sum_tps = 0.0f64;
+                    let mut sum_steady = 0.0f64;
+                    let mut sum_ttft = 0.0f64;
+                    let mut peak_vram = 0usize;
+                    let mut peak_ram = 0usize;
+                    for (idx, p) in prompts.iter().enumerate() {
+                        let formatted = if cli.chat {
+                            ds.tokenizer.format_chat_ex(p, cli.system.as_deref(), cli.think)
+                        } else {
+                            p.clone()
+                        };
+                        let toks_in = ds.tokenizer.encode(&formatted, if cli.no_bos { Some(false) } else { None });
+                        let mut sampler = Sampler::new(sampler_cfg.clone());
+                        let (toks_out, stats) = ds.generate(&toks_in, cli.max_tokens, &mut sampler, |_, _| {})?;
+                        let dec = ds.tokenizer.decode(&toks_out);
+                        sum_tps += stats.decode_tps();
+                        sum_steady += stats.steady_tps();
+                        sum_ttft += stats.ttft_ms;
+                        peak_vram = peak_vram.max(stats.peak_vram_bytes);
+                        peak_ram = peak_ram.max(stats.peak_ram_bytes);
+                        eprintln!(
+                            "[prompt {}/{}] in={} out={} | TTFT={:.1}ms ({:.1} T/s) | dec={:.2} T/s (steady={:.2}) | VRAM={:.1}% RAM={:.1}% NVMe={:.1}% | peakV={:.0}MiB peakR={:.0}MiB",
+                            idx + 1, prompts.len(), stats.prompt_tokens, toks_out.len(),
+                            stats.ttft_ms, stats.prompt_tps(), stats.decode_tps(), stats.steady_tps(),
+                            stats.vram_hit_rate(), stats.ram_hit_rate(), stats.nvme_miss_rate(),
+                            stats.peak_vram_bytes as f64 / 1048576.0, stats.peak_ram_bytes as f64 / 1048576.0,
+                        );
+                        println!("<<<PROMPT_{}>>>\n{}\n<<<END_PROMPT_{}>>>", idx + 1, dec, idx + 1);
+                    }
+                    let n = prompts.len() as f64;
+                    eprintln!(
+                        "Diverse Multi-Prompt Summary ({} prompts): avg_TTFT={:.1}ms | avg_dec={:.2} T/s | avg_steady={:.2} T/s | peak_VRAM={:.0} MiB | peak_RAM={:.0} MiB",
+                        prompts.len(), sum_ttft / n, sum_tps / n, sum_steady / n,
+                        peak_vram as f64 / 1048576.0, peak_ram as f64 / 1048576.0,
+                    );
+                    return Ok(());
+                }
+                let runs = cli.runs.max(1);
+                let mut sum_tps = 0.0f64;
+                let mut best_tps = 0.0f64;
+                let mut sample_out = String::new();
+                for r in 0..runs {
+                    let mut sampler = Sampler::new(sampler_cfg.clone());
+                    let (toks, stats) = ds.generate(&prompt_tokens, cli.max_tokens, &mut sampler, |_, _| {})?;
+                    let tps = stats.decode_tps();
+                    if tps > best_tps { best_tps = tps; }
+                    sum_tps += tps;
+                    eprintln!(
+                        "[bench run {}/{}] TTFT: {:.0} ms | decode: {:.2} T/s | VRAM: {:.1}% | RAM: {:.1}% | NVMe: {:.1}%",
+                        r + 1, runs, stats.ttft_ms, tps,
+                        stats.vram_hit_rate(), stats.ram_hit_rate(), stats.nvme_miss_rate(),
+                    );
+                    if r == runs - 1 { sample_out = ds.tokenizer.decode(&toks); }
+                }
+                println!("\n--- Sample Output ---\n{sample_out}\n---------------------");
+                eprintln!("Bench Summary ({runs} runs): avg={:.2} T/s | peak={:.2} T/s", sum_tps / runs as f64, best_tps);
+                return Ok(());
+            }
+            "chat" => {
+                let mut sampler = Sampler::new(sampler_cfg);
+                let mut history: Vec<u32> = Vec::new();
+                let mut has_turn = false;
+                let mut last_stats: Option<RunStats> = None;
+                let stdin = io::stdin();
+                eprintln!("\n=== ferrous-llm DeepSeek MLA Interactive Chat (live streaming) ===");
+                eprintln!("Commands: /stats | /clear | /exit\n");
+                loop {
+                    print!("You> ");
+                    let _ = io::stdout().flush();
+                    let mut line = String::new();
+                    if stdin.lock().read_line(&mut line).map_err(|e| format!("stdin error: {e}"))? == 0 { break; }
+                    let msg = line.trim();
+                    if msg.is_empty() { continue; }
+                    if matches!(msg, "/exit" | "/quit" | "exit" | "quit") { break; }
+                    if msg == "/clear" || msg == "/reset" {
+                        ds.reset_cache()?;
+                        history.clear();
+                        has_turn = false;
+                        eprintln!("[chat] Context cleared.\n");
+                        continue;
+                    }
+                    if msg == "/stats" {
+                        if let Some(ref st) = last_stats { st.print_summary(true); } else { eprintln!("[chat] No turns run yet."); }
+                        continue;
+                    }
+                    let mut reset_kv = !has_turn || ds.kv_pos + 64 >= ds.max_seq;
+                    let txt = if reset_kv {
+                        ds.tokenizer.format_chat_ex(msg, cli.system.as_deref(), cli.think)
+                    } else {
+                        ds.tokenizer.format_chat_followup_ex(msg, cli.think)
+                    };
+                    let mut toks = ds.tokenizer.encode(&txt, if reset_kv { None } else { Some(false) });
+                    if !reset_kv {
+                        if let Some(&last_h) = history.last() {
+                            if !ds.tokenizer.is_stop(last_h) && ds.kv_pos < history.len() {
+                                history.pop();
+                                toks.insert(0, last_h);
+                            } else if ds.tokenizer.is_stop(last_h) && toks.first() == Some(&last_h) {
+                                history.pop();
+                            }
+                        }
+                    }
+                    if !reset_kv && ds.kv_pos + toks.len() + 16 >= ds.max_seq {
+                        reset_kv = true;
+                        let fresh = ds.tokenizer.format_chat_ex(msg, cli.system.as_deref(), cli.think);
+                        toks = ds.tokenizer.encode(&fresh, None);
+                    }
+                    let avail_gen = ds.max_seq.saturating_sub((if reset_kv { 0 } else { ds.kv_pos }) + toks.len() + 2);
+                    let max_gen = cli.max_tokens.min(avail_gen.max(1));
+                    print!("\nAI> ");
+                    let _ = io::stdout().flush();
+                    let mut printer = StreamPrinter::new();
+                    let (gen_toks, stats) = ds.generate_incremental(&toks, &mut history, reset_kv, max_gen, &mut sampler, |t, tkr| {
+                        printer.push_token(t, tkr);
+                    })?;
+                    printer.finish();
+                    has_turn = true;
+                    eprintln!(
+                        "[{:.2} T/s | {} tok | TTFT {:.0} ms | VRAM {:.1}% / RAM {:.1}% / NVMe {:.1}% | ctx {}/{}]\n",
+                        stats.decode_tps(), gen_toks.len(), stats.ttft_ms,
+                        stats.vram_hit_rate(), stats.ram_hit_rate(), stats.nvme_miss_rate(),
+                        ds.kv_pos, ds.max_seq,
+                    );
+                    last_stats = Some(stats);
+                }
+                return Ok(());
+            }
+            other => return Err(format!("Unknown subcommand: {other}")),
+        }
+    }
+
+    // Detect Qwen3.5 / Qwen3.8 Hybrid-Dense (`qwen35`) architecture early and dispatch to Qwen35Model!
+    if peek_arch == "qwen35" {
+        let t_opts = LoadOptions {
+            max_ctx: cli.ctx,
+            vram_budget_mb: cli.vram_mb,
+            ram_cache_mb: cli.ram_mb,
+            cpu_threads: cli.threads,
+            max_batch: if cli.max_batch > 0 { cli.max_batch } else { 16 },
+            force_cpu_only: cli.cpu_only,
+            preload: cli.preload,
+        };
+        let mut q35 = qwen35::Qwen35Model::load(&cli.model, Arc::clone(&cuda), Arc::clone(&kernels), &t_opts)?;
+        let prompt_tokens = if let Some(ref csv) = cli.tokens_csv {
+            parse_tokens_csv(csv)?
+        } else {
+            let formatted = if cli.chat {
+                q35.tokenizer.format_chat_ex(&cli.prompt, cli.system.as_deref(), cli.think)
+            } else {
+                cli.prompt.clone()
+            };
+            q35.tokenizer.encode(&formatted, if cli.no_bos { Some(false) } else { None })
+        };
+        let sampler_cfg = SamplerConfig {
+            temperature: cli.temp,
+            top_k: cli.top_k,
+            top_p: cli.top_p,
+            repeat_penalty: cli.repeat_penalty,
+            repeat_last_n: 64,
+            seed: cli.seed,
+        };
+        match cli.cmd.as_str() {
+            "logits" => {
+                if prompt_tokens.is_empty() {
+                    return Err("Empty prompt for logits subcommand".into());
+                }
+                q35.reset_cache()?;
+                let mut stats = RunStats::default();
+                let max_b = if cli.max_batch > 0 { cli.max_batch } else { 16 };
+                let mut idx = 0usize;
+                while idx < prompt_tokens.len() {
+                    let end = (idx + max_b).min(prompt_tokens.len());
+                    q35.forward_tokens(&prompt_tokens[idx..end], &mut stats)?;
+                    idx = end;
+                }
+                let logits: Vec<f32> = q35.logits_row_mut().to_vec();
+                print_top_logits(&logits, &q35.tokenizer, 10);
+                return Ok(());
+            }
+            "run" => {
+                let mut sampler = Sampler::new(sampler_cfg);
+                let mut printer = StreamPrinter::new();
+                let (_toks, stats) = q35.generate(&prompt_tokens, cli.max_tokens, &mut sampler, |tok, tkr| {
+                    printer.push_token(tok, tkr);
+                })?;
+                printer.finish();
+                stats.print_summary(false);
+                return Ok(());
+            }
+            "profile" => {
+                let mut sampler = Sampler::new(sampler_cfg);
+                let (toks, stats) = q35.generate(&prompt_tokens, cli.max_tokens, &mut sampler, |_, _| {})?;
+                println!("{}", q35.tokenizer.decode(&toks));
+                stats.print_summary(true);
+                return Ok(());
+            }
+            "bench" => {
+                if let Some(ref pf) = cli.prompts_file {
+                    let prompts = load_prompt_lines(pf)?;
+                    let mut sum_tps = 0.0f64;
+                    let mut sum_steady = 0.0f64;
+                    let mut sum_ttft = 0.0f64;
+                    let mut peak_vram = 0usize;
+                    let mut peak_ram = 0usize;
+                    for (idx, p) in prompts.iter().enumerate() {
+                        let formatted = if cli.chat {
+                            q35.tokenizer.format_chat_ex(p, cli.system.as_deref(), cli.think)
+                        } else {
+                            p.clone()
+                        };
+                        let toks_in = q35.tokenizer.encode(&formatted, if cli.no_bos { Some(false) } else { None });
+                        let mut sampler = Sampler::new(sampler_cfg.clone());
+                        let (toks_out, stats) = q35.generate(&toks_in, cli.max_tokens, &mut sampler, |_, _| {})?;
+                        let dec = q35.tokenizer.decode(&toks_out);
+                        sum_tps += stats.decode_tps();
+                        sum_steady += stats.steady_tps();
+                        sum_ttft += stats.ttft_ms;
+                        peak_vram = peak_vram.max(stats.peak_vram_bytes);
+                        peak_ram = peak_ram.max(stats.peak_ram_bytes);
+                        eprintln!(
+                            "[prompt {}/{}] in={} out={} | TTFT={:.1}ms ({:.1} T/s) | dec={:.2} T/s (steady={:.2}) | peakV={:.0}MiB peakR={:.0}MiB",
+                            idx + 1, prompts.len(), stats.prompt_tokens, toks_out.len(),
+                            stats.ttft_ms, stats.prompt_tps(), stats.decode_tps(), stats.steady_tps(),
+                            stats.peak_vram_bytes as f64 / 1048576.0, stats.peak_ram_bytes as f64 / 1048576.0,
+                        );
+                        println!("<<<PROMPT_{}>>>\n{}\n<<<END_PROMPT_{}>>>", idx + 1, dec, idx + 1);
+                    }
+                    let n = prompts.len() as f64;
+                    eprintln!(
+                        "Diverse Multi-Prompt Summary ({} prompts): avg_TTFT={:.1}ms | avg_dec={:.2} T/s | avg_steady={:.2} T/s | peak_VRAM={:.0} MiB | peak_RAM={:.0} MiB",
+                        prompts.len(), sum_ttft / n, sum_tps / n, sum_steady / n,
+                        peak_vram as f64 / 1048576.0, peak_ram as f64 / 1048576.0,
+                    );
+                    return Ok(());
+                }
+                if let Some(ref mf) = cli.multi_turn_file {
+                    let turns = load_prompt_lines(mf)?;
+                    let mut history: Vec<u32> = Vec::new();
+                    let mut sampler = Sampler::new(sampler_cfg.clone());
+                    for (t_idx, msg) in turns.iter().enumerate() {
+                        let mut reset_kv = t_idx == 0 || q35.kv_pos + 64 >= q35.max_seq;
+                        let formatted = if reset_kv {
+                            q35.tokenizer.format_chat_ex(msg, cli.system.as_deref(), cli.think)
+                        } else {
+                            q35.tokenizer.format_chat_followup_ex(msg, cli.think)
+                        };
+                        let mut toks_in = q35.tokenizer.encode(&formatted, if reset_kv && !cli.no_bos { None } else { Some(false) });
+                        if !reset_kv {
+                            if let Some(&last_h) = history.last() {
+                                if !q35.tokenizer.is_stop(last_h) && q35.kv_pos < history.len() {
+                                    history.pop();
+                                    toks_in.insert(0, last_h);
+                                } else if q35.tokenizer.is_stop(last_h) && toks_in.first() == Some(&last_h) {
+                                    history.pop();
+                                }
+                            }
+                        }
+                        if !reset_kv && q35.kv_pos + toks_in.len() + 16 >= q35.max_seq {
+                            reset_kv = true;
+                            let fresh = q35.tokenizer.format_chat_ex(msg, cli.system.as_deref(), cli.think);
+                            toks_in = q35.tokenizer.encode(&fresh, if !cli.no_bos { None } else { Some(false) });
+                        }
+                        let avail_gen = q35.max_seq.saturating_sub((if reset_kv { 0 } else { q35.kv_pos }) + toks_in.len() + 2);
+                        let max_gen = cli.max_tokens.min(avail_gen.max(1));
+                        let (toks_out, stats) = q35.generate_incremental(&toks_in, &mut history, reset_kv, max_gen, &mut sampler, |_, _| {})?;
+                        let dec = q35.tokenizer.decode(&toks_out);
+                        eprintln!(
+                            "[turn {}/{}] in={} out={} ctx={}/{} | TTFT={:.1}ms | dec={:.2} T/s",
+                            t_idx + 1, turns.len(), stats.prompt_tokens, toks_out.len(), q35.kv_pos, q35.max_seq,
+                            stats.ttft_ms, stats.decode_tps(),
+                        );
+                        println!("<<<TURN_{}>>>\n{}\n<<<END_TURN_{}>>>", t_idx + 1, dec, t_idx + 1);
+                    }
+                    return Ok(());
+                }
+                let runs = cli.runs.max(1);
+                let mut sum_tps = 0.0f64;
+                let mut best_tps = 0.0f64;
+                let mut sample_out = String::new();
+                for r in 0..runs {
+                    let mut sampler = Sampler::new(sampler_cfg.clone());
+                    let (toks, stats) = q35.generate(&prompt_tokens, cli.max_tokens, &mut sampler, |_, _| {})?;
+                    let tps = stats.decode_tps();
+                    if tps > best_tps { best_tps = tps; }
+                    sum_tps += tps;
+                    eprintln!("[bench run {}/{}] TTFT: {:.0} ms | decode: {:.2} T/s", r + 1, runs, stats.ttft_ms, tps);
+                    if r == runs - 1 { sample_out = q35.tokenizer.decode(&toks); }
+                }
+                println!("\n--- Sample Output ---\n{sample_out}\n---------------------");
+                eprintln!("Bench Summary ({runs} runs): avg={:.2} T/s | peak={:.2} T/s", sum_tps / runs as f64, best_tps);
+                return Ok(());
+            }
+            "chat" => {
+                let mut sampler = Sampler::new(sampler_cfg);
+                let mut history: Vec<u32> = Vec::new();
+                let mut has_turn = false;
+                let mut think_opt = cli.think;
+                let mut last_stats: Option<RunStats> = None;
+                let stdin = io::stdin();
+                eprintln!("\n=== ferrous-llm Qwen3.5/3.8 Interactive Chat (live streaming) ===");
+                eprintln!("Commands: /think (toggle reasoning) | /stats | /clear | /exit\n");
+                loop {
+                    print!("You> ");
+                    let _ = io::stdout().flush();
+                    let mut line = String::new();
+                    if stdin.lock().read_line(&mut line).map_err(|e| format!("stdin error: {e}"))? == 0 { break; }
+                    let msg = line.trim();
+                    if msg.is_empty() { continue; }
+                    if matches!(msg, "/exit" | "/quit" | "exit" | "quit") { break; }
+                    if msg == "/think" {
+                        let cur = think_opt.unwrap_or(true);
+                        think_opt = Some(!cur);
+                        eprintln!("[chat] Thinking: {}", if !cur { "ON" } else { "OFF" });
+                        continue;
+                    }
+                    if msg == "/clear" || msg == "/reset" {
+                        q35.reset_cache()?;
+                        history.clear();
+                        has_turn = false;
+                        eprintln!("[chat] Context cleared.\n");
+                        continue;
+                    }
+                    if msg == "/stats" {
+                        if let Some(ref st) = last_stats { st.print_summary(true); } else { eprintln!("[chat] No turns run yet."); }
+                        continue;
+                    }
+                    let mut reset_kv = !has_turn || q35.kv_pos + 64 >= q35.max_seq;
+                    let txt = if reset_kv {
+                        q35.tokenizer.format_chat_ex(msg, cli.system.as_deref(), think_opt)
+                    } else {
+                        q35.tokenizer.format_chat_followup_ex(msg, think_opt)
+                    };
+                    let mut toks = q35.tokenizer.encode(&txt, if reset_kv { None } else { Some(false) });
+                    if !reset_kv {
+                        if let Some(&last_h) = history.last() {
+                            if !q35.tokenizer.is_stop(last_h) && q35.kv_pos < history.len() {
+                                history.pop();
+                                toks.insert(0, last_h);
+                            } else if q35.tokenizer.is_stop(last_h) && toks.first() == Some(&last_h) {
+                                history.pop();
+                            }
+                        }
+                    }
+                    if !reset_kv && q35.kv_pos + toks.len() + 16 >= q35.max_seq {
+                        reset_kv = true;
+                        let fresh = q35.tokenizer.format_chat_ex(msg, cli.system.as_deref(), think_opt);
+                        toks = q35.tokenizer.encode(&fresh, None);
+                    }
+                    let avail_gen = q35.max_seq.saturating_sub((if reset_kv { 0 } else { q35.kv_pos }) + toks.len() + 2);
+                    let max_gen = cli.max_tokens.min(avail_gen.max(1));
+                    print!("\nAI> ");
+                    let _ = io::stdout().flush();
+                    let mut printer = StreamPrinter::new();
+                    let (gen_toks, stats) = q35.generate_incremental(&toks, &mut history, reset_kv, max_gen, &mut sampler, |t, tkr| {
+                        printer.push_token(t, tkr);
+                    })?;
+                    printer.finish();
+                    has_turn = true;
+                    eprintln!("[{:.2} T/s | {} tok | TTFT {:.0} ms | ctx {}/{}]\n", stats.decode_tps(), gen_toks.len(), stats.ttft_ms, q35.kv_pos, q35.max_seq);
+                    last_stats = Some(stats);
+                }
+                return Ok(());
+            }
+            other => return Err(format!("Unknown subcommand: {other}")),
+        }
+    }
+
+    // Detect Qwen4 (`qwen4exp`) architecture early and dispatch to dedicated Qwen4Model engine!
     if peek_arch == "qwen4exp" {
         let t_opts = LoadOptions {
             max_ctx: cli.ctx,
@@ -428,6 +879,9 @@ fn run_main() -> Result<(), String> {
         };
         match cli.cmd.as_str() {
             "logits" => {
+                if prompt_tokens.is_empty() {
+                    return Err("Empty prompt for logits subcommand".into());
+                }
                 q4.reset_cache()?;
                 let mut stats = RunStats::default();
                 let max_b = if cli.max_batch > 0 { cli.max_batch } else { 8 };
@@ -731,6 +1185,9 @@ fn run_main() -> Result<(), String> {
 
     match cli.cmd.as_str() {
         "logits" => {
+            if prompt_tokens.is_empty() {
+                return Err("Empty prompt for logits subcommand".into());
+            }
             model.reset_cache()?;
             let mut stats = RunStats::default();
             let max_b = model.scratch.max_batch;

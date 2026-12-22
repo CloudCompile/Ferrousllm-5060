@@ -55,9 +55,12 @@ __device__ __forceinline__ float __high2float(__half2 h2) {
 
 // Exact GGML quantization block sizes & structs
 #define QK4_0 32
+#define QK4_1 32
 #define QK5_0 32
+#define QK5_1 32
 #define QK8_0 32
 #define QK8_1 32
+#define QK4_NL 32
 #define QK_MXFP4 32
 #define QK_K 256
 
@@ -66,11 +69,91 @@ struct __align__(2) block_q4_0 {
     uint8_t qs[16];
 };
 
+struct __align__(2) block_q4_1 {
+    __half d;
+    __half m;
+    uint8_t qs[16];
+};
+
 struct __align__(2) block_q5_0 {
     __half d;
     uint8_t qh[4];
     uint8_t qs[16];
 };
+
+struct __align__(2) block_q5_1 {
+    __half d;
+    __half m;
+    uint8_t qh[4];
+    uint8_t qs[16];
+};
+
+struct __align__(2) block_iq4_nl {
+    __half d;
+    uint8_t qs[16];
+};
+
+struct __align__(2) block_iq4_xs {
+    __half d;
+    uint16_t scales_h;
+    uint8_t scales_l[4];
+    uint8_t qs[128];
+};
+
+struct __align__(2) block_iq2_xxs {
+    __half d;
+    uint16_t qs[32];
+};
+
+struct __align__(2) block_iq2_xs {
+    __half d;
+    uint16_t qs[32];
+    uint8_t scales[8];
+};
+
+struct __align__(2) block_iq2_s {
+    __half d;
+    uint8_t qs[64];
+    uint8_t qh[8];
+    uint8_t scales[8];
+};
+
+struct __align__(2) block_iq3_xxs {
+    __half d;
+    uint8_t qs[96];
+};
+
+struct __align__(2) block_iq3_s {
+    __half d;
+    uint8_t qs[64];
+    uint8_t qh[8];
+    uint8_t signs[32];
+    uint8_t scales[4];
+};
+
+struct __align__(2) block_iq1_s {
+    __half d;
+    uint8_t qs[32];
+    uint16_t qh[8];
+};
+
+struct __align__(1) block_iq1_m {
+    uint8_t qs[32];
+    uint8_t qh[16];
+    uint8_t scales[8];
+};
+
+static_assert(sizeof(block_q4_1)    == 20,  "block_q4_1 size");
+static_assert(sizeof(block_q5_1)    == 24,  "block_q5_1 size");
+static_assert(sizeof(block_iq4_nl)  == 18,  "block_iq4_nl size");
+static_assert(sizeof(block_iq4_xs)  == 136, "block_iq4_xs size");
+static_assert(sizeof(block_iq2_xxs) == 66,  "block_iq2_xxs size");
+static_assert(sizeof(block_iq2_xs)  == 74,  "block_iq2_xs size");
+static_assert(sizeof(block_iq2_s)   == 82,  "block_iq2_s size");
+static_assert(sizeof(block_iq3_xxs) == 98,  "block_iq3_xxs size");
+static_assert(sizeof(block_iq3_s)   == 110, "block_iq3_s size");
+static_assert(sizeof(block_iq1_s)   == 50,  "block_iq1_s size");
+static_assert(sizeof(block_iq1_m)   == 56,  "block_iq1_m size");
 
 struct __align__(2) block_q8_0 {
     __half d;
@@ -164,6 +247,11 @@ __device__ __forceinline__ float warp_reduce_max(float v) {
 __device__ __forceinline__ int load_int32_unaligned(const void* p) {
     const uint8_t* b = (const uint8_t*)p;
     return (int)((uint32_t)b[0] | ((uint32_t)b[1] << 8) | ((uint32_t)b[2] << 16) | ((uint32_t)b[3] << 24));
+}
+
+__device__ __forceinline__ uint16_t load_u16_unaligned(const void* p) {
+    const uint8_t* b = (const uint8_t*)p;
+    return (uint16_t)((uint32_t)b[0] | ((uint32_t)b[1] << 8));
 }
 
 __device__ __forceinline__ uint32_t load_u32_unaligned(const void* p) {

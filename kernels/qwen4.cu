@@ -1006,4 +1006,72 @@ extern "C" __global__ void dflash2_topk16_f32(
     }
 }
 
+// ============================================================================
+// 17. Qwen3.5 / Qwen3.8 GDN Output RMSNorm * SiLU(z) + Direct Q8_1 Quantize
+//     CRITICAL difference from Qwen4: Qwen3.5/3.8 uses SiLU(z) = z / (1 + exp(-z))!
+//     Grid: (H_v, B), Block: (128)
+// ============================================================================
+extern "C" __global__ void qwen35_ssm_norm_gate_q8_1(
+    const float* __restrict__ gdn_out,   // [B, H_v, 128]
+    const float* __restrict__ ssm_norm,  // [128]
+    const float* __restrict__ z_buf,     // [B, z_stride]
+    float* __restrict__ out_f32,         // [B, H_v * 128] (optional)
+    block_q8_1* __restrict__ out_q8,     // [B, H_v * 4]
+    int H_v,
+    int z_stride,
+    int z_offset,
+    float eps
+) {
+    int h = blockIdx.x;
+    int b = blockIdx.y;
+    int tid = threadIdx.x; // 0..127
+    int lane = tid & 31;
+    int warp = tid >> 5;
+
+    int off = (b * H_v + h) * 128 + tid;
+    float v = gdn_out[off];
+    float ss = warp_reduce_sum(v * v);
+    __shared__ float s_buf[4];
+    if (lane == 0) s_buf[warp] = ss;
+    __syncthreads();
+    if (tid == 0) {
+        float tot = s_buf[0] + s_buf[1] + s_buf[2] + s_buf[3];
+        s_buf[0] = rsqrtf(tot * (1.0f / 128.0f) + eps);
+    }
+    __syncthreads();
+
+    float z = z_buf[(size_t)b * z_stride + z_offset + h * 128 + tid];
+    float silu_z = z / (1.0f + expf(-z));
+    float y = (v * s_buf[0] * ssm_norm[tid]) * silu_z;
+    if (out_f32 != nullptr) {
+        out_f32[off] = y;
+    }
+    if (out_q8 != nullptr) {
+        warp_store_q8_1(y, out_q8 + ((size_t)b * H_v + h) * 4 + warp, lane);
+    }
+}
+
+// ============================================================================
+// 18. Pack separate beta [B, H_v] and alpha [B, H_v] into ba [B, 2 * H_v]
+// ============================================================================
+extern "C" __global__ void qwen35_pack_ba(
+    const float* __restrict__ beta,
+    const float* __restrict__ alpha,
+    float* __restrict__ ba_out,
+    int H_v,
+    int B
+) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    int total = B * 2 * H_v;
+    if (idx >= total) return;
+    int b = idx / (2 * H_v);
+    int r = idx - b * (2 * H_v);
+    if (r < H_v) {
+        ba_out[idx] = beta[(size_t)b * H_v + r];
+    } else {
+        ba_out[idx] = alpha[(size_t)b * H_v + (r - H_v)];
+    }
+}
+
+
 
