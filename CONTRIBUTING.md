@@ -20,7 +20,7 @@ Before opening a Pull Request, please keep these core project principles in mind
 - **New Model Architectures:** Gemma 4 (`gemma4`), `qwen35moe`, Vision/Multimodal (`mmproj` CLIP/SigLIP/Qwen-VL).
 - **Kernel Optimizations:** 2-row / warp-register LUT fast paths for dense I-quants (`IQ4_XS`, `IQ3_XXS`, `IQ2_XXS`), Linux `io_uring` async path.
 - **Cross-Platform Expansion:** Vulkan Compute / AMD & Intel GPU support, macOS / Apple Silicon Metal, CPU-only fallback without NVIDIA driver.
-- **Hardware Benchmarks:** Real-world `bench` reports on RTX 20xx, 30xx, 40xx, and 50xx GPUs (Windows & Linux) using our [GPU Benchmark Issue Template](.github/ISSUE_TEMPLATE/gpu_benchmark.md).
+- **Hardware Benchmarks:** Real-world `bench` reports on RTX 20xx, 30xx, 40xx, and 50xx GPUs (Windows & Linux) using our [Hardware Benchmark Issue Template](.github/ISSUE_TEMPLATE/hardware_benchmark.md) or [Discussions #15](https://github.com/rohitrppatil9188/ferrous-llm/discussions/15).
 
 ---
 
