@@ -584,6 +584,21 @@ impl MuseGlimmerModel {
         for _ in 0..max_new {
             let t_step = Instant::now();
             let tok = {
+                if std::env::var_os("FERROUS_MG_TOKENS").is_some() {
+                    let n = self.cfg.vocab_size;
+                    let mut v = vec![0.0f32; n];
+                    let b = unsafe { std::slice::from_raw_parts_mut(v.as_mut_ptr() as *mut u8, n * 4) };
+                    let _ = self.cuda.sync_stream(self.cuda.compute_stream);
+                    let _ = self.cuda.d2h(b, self.logits.ptr);
+                    let (mut bi, mut bv) = (0usize, f32::NEG_INFINITY);
+                    for (i, &x) in v.iter().enumerate() {
+                        if x > bv {
+                            bv = x;
+                            bi = i;
+                        }
+                    }
+                    eprintln!("[mg-direct] idx={} val={:.3}", bi, bv);
+                }
                 let lg = self.logits_row_mut();
                 if std::env::var_os("FERROUS_MG_TOKENS").is_some() {
                     let (mut bi, mut bv) = (0usize, f32::NEG_INFINITY);
