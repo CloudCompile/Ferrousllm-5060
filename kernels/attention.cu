@@ -817,9 +817,6 @@ extern "C" __global__ void mla_attention_f16(
         }
         dot = warp_reduce_sum(dot);
         float score = __shfl_sync(0xffffffffu, dot, 0) * scale;
-        if (softcap > 0.0f) {
-            score = softcap * tanhf(score / softcap);
-        }
 
         float m_new = fmaxf(m_w, score);
         float alpha = expf(m_w - m_new);

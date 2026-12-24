@@ -757,6 +757,8 @@ fn run_main() -> Result<(), String> {
             decode_batch: if matches!(spec_mode, SpecMode::None) { 1 } else { cli.spec_k + 1 },
             force_cpu_only: cli.cpu_only,
             preload: cli.preload,
+            kv_type_k: cli.kv_type_k,
+            kv_type_v: cli.kv_type_v,
         };
         let mut ds = deepseek::DeepSeekModel::load(&cli.model, Arc::clone(&cuda), Arc::clone(&kernels), &t_opts)?;
         let prompt_tokens = if let Some(ref csv) = cli.tokens_csv {
@@ -950,6 +952,8 @@ fn run_main() -> Result<(), String> {
             decode_batch: if matches!(spec_mode, SpecMode::None) { 1 } else { cli.spec_k + 1 },
             force_cpu_only: cli.cpu_only,
             preload: cli.preload,
+            kv_type_k: cli.kv_type_k,
+            kv_type_v: cli.kv_type_v,
         };
         let mut q35 = qwen35::Qwen35Model::load(&cli.model, Arc::clone(&cuda), Arc::clone(&kernels), &t_opts)?;
         let prompt_tokens = if let Some(ref csv) = cli.tokens_csv {
@@ -1316,7 +1320,11 @@ fn run_main() -> Result<(), String> {
                         }
                         let avail_gen = q4.max_seq.saturating_sub((if reset_kv { 0 } else { q4.kv_pos }) + toks_in.len() + 2);
                         let max_gen = cli.max_tokens.min(avail_gen.max(1));
-                        let (toks_out, stats) = q4.generate_incremental(&toks_in, &mut history, reset_kv, max_gen, &mut sampler, spec_mode, |_, _| {})?;
+                        if reset_kv {
+                            q4.reset_cache()?;
+                        }
+                        let (toks_out, _reused, stats) =
+                            q4.generate_incremental(&toks_in, max_gen, &mut sampler, spec_mode, |_, _, _| true, |_, _| true)?;
                         let dec = q4.tokenizer.decode(&toks_out);
                         sum_tps += stats.decode_tps();
                         sum_steady += stats.steady_tps();
@@ -1641,7 +1649,6 @@ fn run_main() -> Result<(), String> {
                         printer.push_token(t, tkr);
                     })?;
                     printer.finish();
-                    has_turn = true;
                     if stats.spec_steps > 0 {
                         let acc_pct = 100.0 * stats.spec_accepted as f64 / stats.spec_drafted.max(1) as f64;
                         let tps_step = (stats.spec_steps + stats.spec_accepted) as f64 / stats.spec_steps as f64;

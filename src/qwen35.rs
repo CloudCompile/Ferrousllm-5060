@@ -922,6 +922,8 @@ impl Qwen35Model {
                         1.0,
                         0,
                         0,
+                        0,
+                        0,
                         stream,
                     )?;
 
@@ -946,6 +948,8 @@ impl Qwen35Model {
                         0,
                         scale,
                         b_i32,
+                        0,
+                        0,
                         stream,
                     )?;
                     if !fuse_q8 && !wo.needs_f32_input() {
