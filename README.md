@@ -83,6 +83,9 @@ Optional build-time environment variables:
 
 ```bash
 cargo test --release -- --nocapture
+
+# Launch interactive chat (Windows: .\target\release\ferrous-llm.exe | Linux: ./target/release/ferrous-llm)
+./target/release/ferrous-llm chat --model ./models/LFM2.5-8B-A1B-Q6_K.gguf --ctx 1024 --threads 6
 ```
 
 ---

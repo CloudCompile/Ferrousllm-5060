@@ -12,6 +12,8 @@ const CU_FILES: &[&str] = &[
     "vision.cu",
 ];
 
+const HEADER_FILES: &[&str] = &["common.cuh", "iq_tables.cuh"];
+
 #[cfg(windows)]
 #[link(name = "kernel32")]
 unsafe extern "system" {
@@ -67,12 +69,16 @@ unsafe fn compile_with_nvrtc_handle(
         let get_ptx: FnGetBuf = sym!("nvrtcGetPTX", FnGetBuf);
         let destroy: FnDestroy = sym!("nvrtcDestroyProgram", FnDestroy);
 
-        let common_src = std::fs::read_to_string(kernels_dir.join("common.cuh"))
-            .expect("read kernels/common.cuh");
-        let common_c = CString::new(common_src).unwrap();
-        let common_name = CString::new("common.cuh").unwrap();
-        let headers = [common_c.as_ptr()];
-        let inc_names = [common_name.as_ptr()];
+        let mut header_srcs: Vec<CString> = Vec::with_capacity(HEADER_FILES.len());
+        let mut header_names: Vec<CString> = Vec::with_capacity(HEADER_FILES.len());
+        for h in HEADER_FILES {
+            let src = std::fs::read_to_string(kernels_dir.join(h))
+                .unwrap_or_else(|e| panic!("read kernels/{h}: {e}"));
+            header_srcs.push(CString::new(src).unwrap());
+            header_names.push(CString::new(*h).unwrap());
+        }
+        let headers: Vec<*const c_char> = header_srcs.iter().map(|c| c.as_ptr()).collect();
+        let inc_names: Vec<*const c_char> = header_names.iter().map(|c| c.as_ptr()).collect();
 
         let virt_arch = if let Some(rest) = cuda_arch.strip_prefix("sm_") {
             format!("compute_{rest}")
@@ -97,7 +103,7 @@ unsafe fn compile_with_nvrtc_handle(
                 &mut prog,
                 src_c.as_ptr(),
                 name_c.as_ptr(),
-                1,
+                headers.len() as c_int,
                 headers.as_ptr(),
                 inc_names.as_ptr(),
             );
@@ -181,15 +187,41 @@ fn compile_with_nvrtc_unix(
 }
 
 #[cfg(windows)]
+fn find_local_nvrtc(manifest_dir: &Path) -> Option<(PathBuf, PathBuf)> {
+    let toolchain = manifest_dir.join(".toolchain");
+    let mut candidates: Vec<(u32, PathBuf, PathBuf)> = Vec::new();
+    for dir in std::fs::read_dir(&toolchain).ok()?.flatten() {
+        let bin = dir.path().join("bin");
+        for entry in std::fs::read_dir(&bin).ok()?.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            // nvrtc64_<version>.dll -> rank by the numeric version so the newest toolkit wins.
+            let Some(ver) = name
+                .strip_prefix("nvrtc64_")
+                .and_then(|s| s.strip_suffix(".dll"))
+                .and_then(|s| s.split('_').next())
+            else {
+                continue;
+            };
+            let Ok(n) = ver.parse::<u32>() else { continue };
+            candidates.push((n, bin.clone(), entry.path()));
+        }
+    }
+    candidates.sort();
+    let (_, bin, dll) = candidates.pop()?;
+    Some((bin, dll))
+}
+
+#[cfg(windows)]
 fn build_kernels(manifest_dir: &Path, kernels_dir: &Path, out_dir: &Path, cuda_arch: &str) {
-    // Fast, MSVC-independent path: if local .toolchain/cuda12/bin/nvrtc64_120_0.dll exists (and no CUDA_PATH override),
-    // compile via official NVIDIA CUDA 12.0 NVRTC -> PTX 8.0 (runs on 2023+ GeForce 528 through 2026 RTX 50-series!).
+    // Fast, MSVC-independent path: a bundled NVRTC under .toolchain/cuda*/bin needs no CUDA Toolkit
+    // install, no admin rights and no MSVC. Pick the newest bundled NVRTC so a Blackwell-era
+    // toolkit (12.8+/13.x) can target sm_120, while CUDA 12.0's PTX 8.0 still covers sm_75..sm_90.
     let explicit_cuda_path = env::var("CUDA_PATH").ok().filter(|s| !s.trim().is_empty());
-    let local_nvrtc_dir = manifest_dir.join(".toolchain").join("cuda12").join("bin");
-    let local_nvrtc_dll = local_nvrtc_dir.join("nvrtc64_120_0.dll");
-    if explicit_cuda_path.is_none() && local_nvrtc_dll.exists() {
-        if compile_with_nvrtc(&local_nvrtc_dir, &local_nvrtc_dll, kernels_dir, out_dir, cuda_arch) {
-            return;
+    if explicit_cuda_path.is_none() {
+        if let Some((local_nvrtc_dir, local_nvrtc_dll)) = find_local_nvrtc(manifest_dir) {
+            if compile_with_nvrtc(&local_nvrtc_dir, &local_nvrtc_dll, kernels_dir, out_dir, cuda_arch) {
+                return;
+            }
         }
     }
 
@@ -478,7 +510,9 @@ fn main() {
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
     let kernels_dir = manifest_dir.join("kernels");
 
-    println!("cargo:rerun-if-changed=kernels/common.cuh");
+    for h in HEADER_FILES {
+        println!("cargo:rerun-if-changed=kernels/{h}");
+    }
     for cu_name in CU_FILES {
         println!("cargo:rerun-if-changed=kernels/{cu_name}");
     }

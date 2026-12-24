@@ -84,6 +84,7 @@ extern "C" __global__ void rms_norm_heads(
 extern "C" __global__ void rope_apply(
     float* __restrict__ q,
     float* __restrict__ k,
+    const float* __restrict__ rope_factors,
     int n_q_heads,
     int n_kv_heads,
     int head_dim,
@@ -116,9 +117,12 @@ extern "C" __global__ void rope_apply(
     int base_pos = (d_pos_ptr != nullptr) ? d_pos_ptr[0] : start_pos;
     float pos = (float)(base_pos + b);
     float inv_freq = 1.0f / powf(freq_base, (float)(2 * i) / (float)head_dim);
+    if (rope_factors != nullptr) {
+        inv_freq /= rope_factors[i];
+    }
 
-    // Optional YaRN frequency interpolation (for gpt-oss)
-    float mscale = 1.0f;
+    // Optional YaRN or Linear RoPE frequency interpolation + attn_factor magnitude scaling
+    float mscale = yarn_attn_factor;
     if (yarn_ext_factor > 0.0f && freq_scale < 1.0f) {
         float pi = 3.14159265358979323846f;
         float low = floorf((float)head_dim * logf((float)orig_ctx / (yarn_beta_fast * 2.0f * pi)) / (2.0f * logf(freq_base)));
@@ -131,7 +135,8 @@ extern "C" __global__ void rope_apply(
         if (ramp > 1.0f) ramp = 1.0f;
         float inv_interp = inv_freq * freq_scale;
         inv_freq = inv_interp * ramp + inv_freq * (1.0f - ramp);
-        mscale = yarn_attn_factor;
+    } else if (freq_scale != 1.0f) {
+        inv_freq *= freq_scale;
     }
 
     float angle = pos * inv_freq;
@@ -216,6 +221,79 @@ extern "C" __global__ void vec_zero(
 ) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) dst[i] = 0.0f;
+}
+
+extern "C" __global__ void vec_scale_inplace(
+    float* __restrict__ dst,
+    float scale,
+    int n
+) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) dst[i] *= scale;
+}
+
+extern "C" __global__ void geglu_inplace(
+    float* __restrict__ gate,
+    const float* __restrict__ up,
+    int total_elems
+) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= total_elems) return;
+    float g = gate[i];
+    // Exact GGML GELU (tanh approximation): 0.5 * g * (1 + tanh(sqrt(2/pi) * (g + 0.044715 * g^3)))
+    float inner = 0.7978845608028654f * (g + 0.044715f * g * g * g);
+    float gelu = 0.5f * g * (1.0f + tanhf(inner));
+    gate[i] = gelu * up[i];
+}
+
+extern "C" __global__ void logit_softcap_inplace(
+    float* __restrict__ logits,
+    float cap,
+    int total_elems
+) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= total_elems) return;
+    logits[i] = cap * tanhf(logits[i] / cap);
+}
+
+// Split fused [B, q_dim + 2 * kv_dim] QKV output (Phi-3 / Phi-4) into Q, K, V
+extern "C" __global__ void split_qkv_fused(
+    const float* __restrict__ qkv,
+    float* __restrict__ q,
+    float* __restrict__ k,
+    float* __restrict__ v,
+    int q_dim,
+    int kv_dim,
+    int B
+) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    int total = q_dim + 2 * kv_dim;
+    int b = blockIdx.y;
+    if (b >= B || i >= total) return;
+    float val = qkv[(size_t)b * total + i];
+    if (i < q_dim) {
+        q[(size_t)b * q_dim + i] = val;
+    } else if (i < q_dim + kv_dim) {
+        k[(size_t)b * kv_dim + (i - q_dim)] = val;
+    } else {
+        v[(size_t)b * kv_dim + (i - q_dim - kv_dim)] = val;
+    }
+}
+
+// Fused gate_up [B, 2 * ffn_dim] -> SiLU(gate) * up [B, ffn_dim] (Phi-3 / Phi-4)
+extern "C" __global__ void swiglu_fused_inplace(
+    const float* __restrict__ gate_up,
+    float* __restrict__ out,
+    int ffn_dim,
+    int B
+) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    int b = blockIdx.y;
+    if (b >= B || i >= ffn_dim) return;
+    const float* row = gate_up + (size_t)b * (2 * ffn_dim);
+    float g = row[i];
+    float u = row[ffn_dim + i];
+    out[(size_t)b * ffn_dim + i] = (g / (1.0f + expf(-g))) * u;
 }
 
 // ============================================================================
@@ -384,8 +462,9 @@ extern "C" __global__ void qk_norm_rope_kv_update_f16(
     float* __restrict__ q,
     float* __restrict__ k,
     const float* __restrict__ v,
-    const float* __restrict__ q_norm_w,  // optional
-    const float* __restrict__ k_norm_w,  // optional
+    const float* __restrict__ q_norm_w,     // optional
+    const float* __restrict__ k_norm_w,     // optional
+    const float* __restrict__ rope_factors, // optional [rope_dim / 2] (LongRoPE / Phi-3 / Phi-4)
     void* __restrict__ k_cache,
     void* __restrict__ v_cache,
     int n_q_heads,
@@ -442,7 +521,7 @@ extern "C" __global__ void qk_norm_rope_kv_update_f16(
     s_v[d] = val;
     __syncthreads();
 
-    // 2. Apply RoPE (supports full or partial rope_dim <= head_dim, NeoX mode=0 or Llama mode=1, YaRN)
+    // 2. Apply RoPE (supports full or partial rope_dim <= head_dim, NeoX mode=0 or Llama mode=1, LongRoPE, YaRN)
     int base_pos = (d_pos_ptr != nullptr) ? d_pos_ptr[0] : start_pos;
     int pos_i = base_pos + b;
     float out_val = val;
@@ -450,7 +529,10 @@ extern "C" __global__ void qk_norm_rope_kv_update_f16(
         int half_r = rope_dim >> 1;
         int pair_idx = (mode == 0) ? (d < half_r ? d : (d - half_r)) : (d >> 1);
         float inv_freq = 1.0f / powf(freq_base, (float)(2 * pair_idx) / (float)rope_dim);
-        float mscale = 1.0f;
+        if (rope_factors != nullptr) {
+            inv_freq /= rope_factors[pair_idx];
+        }
+        float mscale = yarn_attn_factor;
         if (yarn_ext_factor > 0.0f && freq_scale < 1.0f) {
             float pi = 3.14159265358979323846f;
             float low = floorf((float)rope_dim * logf((float)orig_ctx / (yarn_beta_fast * 2.0f * pi)) / (2.0f * logf(freq_base)));
@@ -462,7 +544,8 @@ extern "C" __global__ void qk_norm_rope_kv_update_f16(
             if (ramp < 0.0f) ramp = 0.0f;
             if (ramp > 1.0f) ramp = 1.0f;
             inv_freq = (inv_freq * freq_scale) * ramp + inv_freq * (1.0f - ramp);
-            mscale = yarn_attn_factor;
+        } else if (freq_scale != 1.0f) {
+            inv_freq *= freq_scale;
         }
         float angle = (float)pos_i * inv_freq;
         float c, s;

@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Instant;
@@ -26,6 +26,9 @@ pub enum ModelArch {
     Qwen3Moe,
     Lfm2Moe,
     GptOss,
+    Gemma2,
+    Gemma3,
+    Phi3,
 }
 
 #[derive(Debug, Clone)]
@@ -38,10 +41,12 @@ pub struct ModelConfig {
     pub n_heads: usize,
     pub n_kv_heads: usize,
     pub head_dim: usize,
+    pub rope_dim: usize,
     pub vocab_size: usize,
     pub max_seq_len: usize,
     pub rms_eps: f32,
     pub rope_base: f32,
+    pub rope_base_swa: f32,
     pub rope_freq_scale: f32,
     pub yarn_ext_factor: f32,
     pub yarn_attn_factor: f32,
@@ -49,6 +54,12 @@ pub struct ModelConfig {
     pub yarn_beta_slow: f32,
     pub rope_orig_ctx: usize,
     pub rope_mode: i32, // 0 = NeoX split, 1 = interleaved
+    pub attn_scale: f32,
+    pub attn_logit_softcap: f32,
+    pub final_logit_softcap: f32,
+    pub embed_scale: f32,
+    pub is_geglu: bool,
+    pub has_post_norms: bool,
     pub n_experts: usize,
     pub n_experts_used: usize,
     pub leading_dense_blocks: usize,
@@ -65,6 +76,7 @@ pub struct LoadOptions {
     pub ram_cache_mb: usize,   // 0 = auto (safe fraction of available system RAM)
     pub cpu_threads: usize,    // 0 = auto (6 physical cores / 12 threads tuned)
     pub max_batch: usize,      // max batch size for prefill / speculative verification (default 16)
+    pub decode_batch: usize,   // largest decode batch: 1, or 1 + spec_k with speculation (sizes the CUDA graph reserve)
     pub force_cpu_only: bool,
     pub preload: bool,         // pre-warm Tier 0/1 MoE caches sequentially at load (eliminates cold-start ramp!)
     pub kv_type_k: KvQuant,    // KV cache K quantization (default: F16)
@@ -79,6 +91,7 @@ impl Default for LoadOptions {
             ram_cache_mb: 0,
             cpu_threads: 0,
             max_batch: 16,
+            decode_batch: 1,
             force_cpu_only: false,
             preload: true,
             kv_type_k: KvQuant::F16,
@@ -96,6 +109,7 @@ pub struct GpuWeight {
 
 pub struct DenseLayerGpu {
     pub attn_norm: GpuBuf,
+    pub attn_qkv: Option<GpuWeight>, // Fused QKV (Phi-3 / Phi-4)
     pub attn_q: Option<GpuWeight>,
     pub attn_q_bias: Option<GpuBuf>,
     pub attn_k: Option<GpuWeight>,
@@ -107,16 +121,19 @@ pub struct DenseLayerGpu {
     pub attn_q_norm: Option<GpuBuf>,
     pub attn_k_norm: Option<GpuBuf>,
     pub attn_sinks: Option<GpuBuf>,
+    pub attn_post_norm: Option<GpuBuf>, // Gemma 2 / Gemma 3 post_attention_norm
     // LFM2 ShortConv weights (when this layer is a shortconv block)
     pub sc_in_proj: Option<GpuWeight>,
     pub sc_conv_w: Option<GpuBuf>,
     pub sc_out_proj: Option<GpuWeight>,
     // Post-attention / FFN norm
     pub ffn_norm: GpuBuf,
+    pub ffn_post_norm: Option<GpuBuf>, // Gemma 2 / Gemma 3 post_ffw_norm
     // Dense FFN (for dense models or leading dense blocks of LFM2)
     pub ffn_gate: Option<GpuWeight>,
     pub ffn_up: Option<GpuWeight>,
     pub ffn_down: Option<GpuWeight>,
+    pub is_fused_ffn_up: bool, // Phi-3 / Phi-4 fused [gate | up] in ffn_up
     // MoE Router (pinned in VRAM for MoE layers)
     pub moe_router: Option<GpuWeight>,
     pub moe_router_bias: Option<GpuBuf>,
@@ -145,8 +162,10 @@ pub struct DenseLayerGpu {
 /// so ~99% of RTX 3050 VRAM is utilized with zero wasted capacity!
 pub struct DenseLayerCpuMeta {
     pub attn_norm: Vec<f32>,
+    pub attn_post_norm: Option<Vec<f32>>,
     pub ffn_norm: Vec<f32>,
-    pub attn_q: TensorInfo,
+    pub ffn_post_norm: Option<Vec<f32>>,
+    pub attn_q: TensorInfo, // holds attn_qkv when `is_fused_qkv` is true
     pub attn_k: TensorInfo,
     pub attn_v: TensorInfo,
     pub attn_o: TensorInfo,
@@ -159,6 +178,9 @@ pub struct DenseLayerCpuMeta {
     pub ffn_gate: TensorInfo,
     pub ffn_up: TensorInfo,
     pub ffn_down: TensorInfo,
+    pub is_fused_qkv: bool,
+    pub is_fused_ffn_up: bool,
+    pub is_sliding_window: bool,
     // Optional partial-layer GPU split on the boundary layer (Attention, and optionally FFN Gate+Up!)
     pub boundary_gpu: Option<Box<DenseLayerGpu>>,
     pub boundary_has_ffn_gu: bool,
@@ -172,14 +194,22 @@ impl DenseLayerCpuMeta {
         if self.boundary_has_ffn_gu {
             [0, 0, 0, 0, 0, 0, self.ffn_down.nbytes]
         } else if self.boundary_gpu.is_some() {
-            [0, 0, 0, 0, self.ffn_gate.nbytes, self.ffn_up.nbytes, self.ffn_down.nbytes]
+            [
+                0,
+                0,
+                0,
+                0,
+                if self.is_fused_ffn_up { 0 } else { self.ffn_gate.nbytes },
+                self.ffn_up.nbytes,
+                self.ffn_down.nbytes,
+            ]
         } else {
             [
                 self.attn_q.nbytes,
-                self.attn_k.nbytes,
-                self.attn_v.nbytes,
+                if self.is_fused_qkv { 0 } else { self.attn_k.nbytes },
+                if self.is_fused_qkv { 0 } else { self.attn_v.nbytes },
                 self.attn_o.nbytes,
-                self.ffn_gate.nbytes,
+                if self.is_fused_ffn_up { 0 } else { self.ffn_gate.nbytes },
                 self.ffn_up.nbytes,
                 self.ffn_down.nbytes,
             ]
@@ -253,6 +283,8 @@ pub struct LlmModel {
     pub _tok_emb_gpu_buf: Option<GpuBuf>,
     pub output_norm: GpuBuf,
     pub lm_head: GpuWeight,
+    pub rope_factors_gpu: Option<GpuBuf>,
+    pub rope_factors_cpu: Option<Vec<f32>>,
 
     pub layers: Vec<LayerStorage>,
     pub gpu_layer_count: usize,
@@ -349,37 +381,90 @@ fn upload_weight_tensor_direct(
     })
 }
 
-/// Exact CPU RoPE matching `kernels/ops.cu::rope_apply` (NeoX split-half `mode==0`, Llama interleaved `mode==1`, full YaRN).
+#[inline]
+fn layer_is_swa(arch: ModelArch, sliding_window: usize, l: usize) -> bool {
+    if sliding_window == 0 {
+        return false;
+    }
+    match arch {
+        ModelArch::GptOss | ModelArch::Gemma2 => l % 2 == 0,
+        ModelArch::Gemma3 => l % 6 < 5,
+        _ => false,
+    }
+}
+
+#[inline]
+fn layer_rope_base(cfg: &ModelConfig, l: usize) -> f32 {
+    if layer_is_swa(cfg.arch, cfg.sliding_window, l) && cfg.rope_base_swa > 0.0 {
+        cfg.rope_base_swa
+    } else {
+        cfg.rope_base
+    }
+}
+
+#[inline]
+fn layer_rope_freq_scale(cfg: &ModelConfig, l: usize) -> f32 {
+    // Gemma 3 applies linear RoPE scaling (e.g., factor=8 on 4B/12B/27B) ONLY to global attention layers;
+    // local sliding-window layers keep unscaled frequency (1.0).
+    if cfg.arch == ModelArch::Gemma3 && layer_is_swa(cfg.arch, cfg.sliding_window, l) {
+        1.0
+    } else {
+        cfg.rope_freq_scale
+    }
+}
+
+#[inline]
+fn cpu_gelu_tanh(g: f32) -> f32 {
+    0.5 * g * (1.0 + (0.7978845608028654f32 * (g + 0.044715 * g * g * g)).tanh())
+}
+
+/// Exact CPU RoPE matching `kernels/ops.cu::rope_apply` (NeoX split-half `mode==0`, Llama interleaved `mode==1`, partial RoPE, LongRoPE, Linear & YaRN).
 #[inline]
 pub(crate) fn cpu_apply_rope_head(vec: &mut [f32], pos: usize, cfg: &ModelConfig) {
-    let hd = cfg.head_dim;
-    let half_d = hd >> 1;
+    cpu_apply_rope_head_ex(vec, pos, cfg, cfg.rope_base, cfg.rope_freq_scale, None);
+}
+
+#[inline]
+pub(crate) fn cpu_apply_rope_head_ex(
+    vec: &mut [f32],
+    pos: usize,
+    cfg: &ModelConfig,
+    freq_base: f32,
+    freq_scale: f32,
+    rope_factors: Option<&[f32]>,
+) {
+    let rd = cfg.rope_dim.min(cfg.head_dim);
+    let half_d = rd >> 1;
     let pos_f = pos as f32;
-    let freq_base = cfg.rope_base;
-    let freq_scale = cfg.rope_freq_scale;
     let use_yarn = cfg.yarn_ext_factor > 0.0 && freq_scale < 1.0;
     let (low, denom) = if use_yarn {
         let pi = std::f32::consts::PI;
-        let lo = ((hd as f32) * ((cfg.rope_orig_ctx as f32) / (cfg.yarn_beta_fast * 2.0 * pi)).ln()
+        let lo = ((rd as f32) * ((cfg.rope_orig_ctx as f32) / (cfg.yarn_beta_fast * 2.0 * pi)).ln()
             / (2.0 * freq_base.ln()))
             .floor()
             .max(0.0);
-        let hi = ((hd as f32) * ((cfg.rope_orig_ctx as f32) / (cfg.yarn_beta_slow * 2.0 * pi)).ln()
+        let hi = ((rd as f32) * ((cfg.rope_orig_ctx as f32) / (cfg.yarn_beta_slow * 2.0 * pi)).ln()
             / (2.0 * freq_base.ln()))
             .ceil()
-            .min((hd - 1) as f32);
+            .min((rd - 1) as f32);
         (lo, if hi == lo { 0.001 } else { hi - lo })
     } else {
         (0.0, 1.0)
     };
+    let mscale = cfg.yarn_attn_factor;
     for i in 0..half_d {
-        let mut inv_freq = 1.0f32 / freq_base.powf((2 * i) as f32 / (hd as f32));
-        let mut mscale = 1.0f32;
+        let mut inv_freq = 1.0f32 / freq_base.powf((2 * i) as f32 / (rd as f32));
+        if let Some(rf) = rope_factors {
+            if i < rf.len() {
+                inv_freq /= rf[i];
+            }
+        }
         if use_yarn {
             let ramp = ((i as f32 - low) / denom).clamp(0.0, 1.0);
             let inv_interp = inv_freq * freq_scale;
             inv_freq = inv_interp * ramp + inv_freq * (1.0 - ramp);
-            mscale = cfg.yarn_attn_factor;
+        } else if freq_scale != 1.0 {
+            inv_freq *= freq_scale;
         }
         let (mut s, mut c) = (pos_f * inv_freq).sin_cos();
         c *= mscale;
@@ -413,13 +498,34 @@ pub(crate) fn cpu_gqa_attention_head_slice(
     out: &mut [f32],
     scores_buf: &mut [f32],
 ) {
+    cpu_gqa_attention_head_slice_ex(q_vec, k_cache, v_cache, kv_heads, kh, hd, t_start, cur_pos, scale, 0.0, out, scores_buf);
+}
+
+#[inline]
+pub(crate) fn cpu_gqa_attention_head_slice_ex(
+    q_vec: &[f32],
+    k_cache: &[u16],
+    v_cache: &[u16],
+    kv_heads: usize,
+    kh: usize,
+    hd: usize,
+    t_start: usize,
+    cur_pos: usize,
+    scale: f32,
+    softcap: f32,
+    out: &mut [f32],
+    scores_buf: &mut [f32],
+) {
     let n_ctx = cur_pos + 1 - t_start;
     let kv_stride = kv_heads * hd;
     let kh_off = kh * hd;
     let mut max_s = f32::NEG_INFINITY;
     for (idx, t) in (t_start..=cur_pos).enumerate() {
         let base = t * kv_stride + kh_off;
-        let sc = dot_f32_f16_fast(q_vec, &k_cache[base..base + hd]) * scale;
+        let mut sc = dot_f32_f16_fast(q_vec, &k_cache[base..base + hd]) * scale;
+        if softcap > 0.0 {
+            sc = softcap * (sc / softcap).tanh();
+        }
         scores_buf[idx] = sc;
         if sc > max_s {
             max_s = sc;
@@ -479,6 +585,7 @@ pub(crate) fn cpu_gqa_attention_head_kvq_slice(
     t_start: usize,
     cur_pos: usize,
     scale: f32,
+    softcap: f32,
     out: &mut [f32],
     scores_buf: &mut [f32],
 ) {
@@ -492,7 +599,10 @@ pub(crate) fn cpu_gqa_attention_head_kvq_slice(
     let mut max_s = f32::NEG_INFINITY;
     for (idx, t) in (t_start..=cur_pos).enumerate() {
         let base = t * k_stride + kh_k_off;
-        let sc = kv_dot_f32_cpu(k_type, q_vec, &k_cache[base..base + k_hb]) * scale;
+        let mut sc = kv_dot_f32_cpu(k_type, q_vec, &k_cache[base..base + k_hb]) * scale;
+        if softcap > 0.0 {
+            sc = softcap * (sc / softcap).tanh();
+        }
         scores_buf[idx] = sc;
         if sc > max_s {
             max_s = sc;
@@ -526,17 +636,36 @@ impl LlmModel {
     ) -> Result<Self, String> {
         let t_load = Instant::now();
         let gguf = GgufFile::open(path)?;
-        let tokenizer = Tokenizer::from_gguf(&gguf)?;
-
         let arch_str = gguf.arch();
+        if gguf.get_str("general.type") == Some("mmproj") || arch_str == "clip" {
+            return Err(format!(
+                "Unsupported GGUF: '{}' is a vision/multimodal projector (general.architecture = '{}', general.type = '{}'). \
+                 Multimodal vision projectors (mmproj/CLIP/SigLIP) require a separate vision encoder pipeline and are planned for a dedicated milestone; \
+                 please load the companion text language model GGUF instead.",
+                gguf.path.file_name().unwrap_or_default().to_string_lossy(),
+                arch_str,
+                gguf.get_str("general.type").unwrap_or("unknown")
+            ));
+        }
         let arch = match arch_str {
+            "llama" => ModelArch::Llama,
             "qwen2" => ModelArch::Qwen2,
             "qwen3" => ModelArch::Qwen3,
             "qwen3moe" => ModelArch::Qwen3Moe,
-            "lfm2moe" => ModelArch::Lfm2Moe,
+            "lfm2moe" | "lfm2" => ModelArch::Lfm2Moe,
             "gpt-oss" => ModelArch::GptOss,
-            _ => ModelArch::Llama,
+            "gemma2" => ModelArch::Gemma2,
+            "gemma3" => ModelArch::Gemma3,
+            "phi3" => ModelArch::Phi3,
+            other => {
+                return Err(format!(
+                    "Unsupported GGUF architecture '{}'. Supported architectures in FerrousLLM: \
+                     llama, qwen2, qwen3, qwen3moe, qwen35, qwen4exp, lfm2, lfm2moe, gpt-oss, gemma2, gemma3, phi3, deepseek2.",
+                    other
+                ));
+            }
         };
+        let tokenizer = Tokenizer::from_gguf(&gguf)?;
 
         let pfx = arch_str;
         let n_layers = gguf.get_u32(&format!("{pfx}.block_count")).ok_or("missing block_count")? as usize;
@@ -544,6 +673,9 @@ impl LlmModel {
         let ffn_dim = gguf.get_u32(&format!("{pfx}.feed_forward_length")).unwrap_or(dim as u32 * 4) as usize;
         let expert_ffn_dim = gguf.get_u32(&format!("{pfx}.expert_feed_forward_length")).unwrap_or(ffn_dim as u32) as usize;
         let n_heads = gguf.get_u32(&format!("{pfx}.attention.head_count")).ok_or("missing head_count")? as usize;
+        if n_layers == 0 || dim == 0 || n_heads == 0 {
+            return Err(format!("Invalid GGUF dimensions: n_layers={n_layers}, dim={dim}, n_heads={n_heads}"));
+        }
 
         let kv_heads_per_layer: Vec<usize> = match gguf.metadata.get(&format!("{pfx}.attention.head_count_kv")) {
             Some(GgufValue::ArrU32(arr)) => arr.iter().map(|&x| x as usize).collect(),
@@ -551,12 +683,29 @@ impl LlmModel {
             Some(v) => vec![v.as_u32().unwrap_or(n_heads as u32) as usize; n_layers],
             None => vec![n_heads; n_layers],
         };
+        if kv_heads_per_layer.len() < n_layers {
+            return Err(format!(
+                "Invalid GGUF: {pfx}.attention.head_count_kv len ({}) < block_count ({n_layers})",
+                kv_heads_per_layer.len()
+            ));
+        }
         let n_kv_heads = kv_heads_per_layer.iter().copied().max().unwrap_or(n_heads).max(1);
         let head_dim = gguf
             .get_u32(&format!("{pfx}.attention.key_length"))
             .map(|v| v as usize)
             .unwrap_or(dim / n_heads);
+        if head_dim == 0 || head_dim > 256 {
+            return Err(format!("Unsupported GGUF attention head_dim={head_dim} (supported: 1..=256)"));
+        }
+        let rope_dim = gguf
+            .get_u32(&format!("{pfx}.rope.dimension_count"))
+            .map(|v| v as usize)
+            .unwrap_or(head_dim)
+            .min(head_dim);
         let tok_emb_info = gguf.tensor("token_embd.weight")?.clone();
+        if tok_emb_info.dims.len() < 2 {
+            return Err(format!("Corrupted GGUF: token_embd.weight must be 2D (got {}D)", tok_emb_info.dims.len()));
+        }
         let vocab_size = tok_emb_info.dims[1] as usize;
         let model_ctx = gguf.get_u32(&format!("{pfx}.context_length")).unwrap_or(4096) as usize;
         let max_seq_len = opts.max_ctx.min(model_ctx).max(256);
@@ -564,14 +713,20 @@ impl LlmModel {
             .get_f32(&format!("{pfx}.attention.layer_norm_rms_epsilon"))
             .unwrap_or(1e-5);
         let rope_base = gguf.get_f32(&format!("{pfx}.rope.freq_base")).unwrap_or(10000.0);
+        let rope_base_swa = match arch {
+            ModelArch::Gemma3 => gguf.get_f32(&format!("{pfx}.rope.freq_base_swa")).unwrap_or(10000.0),
+            ModelArch::Gemma2 => gguf.get_f32(&format!("{pfx}.rope.freq_base_swa")).unwrap_or(rope_base),
+            _ => gguf.get_f32(&format!("{pfx}.rope.freq_base_swa")).unwrap_or(rope_base),
+        };
         let rope_factor = gguf.get_f32(&format!("{pfx}.rope.scaling.factor")).unwrap_or(1.0);
         let rope_freq_scale = if rope_factor > 1.0 { 1.0 / rope_factor } else { 1.0 };
         let is_yarn = gguf.get_str(&format!("{pfx}.rope.scaling.type")) == Some("yarn");
         let yarn_ext_factor = if is_yarn { 1.0 } else { 0.0 };
+        let rope_attn_factor = gguf.get_f32(&format!("{pfx}.rope.scaling.attn_factor")).unwrap_or(1.0);
         let yarn_attn_factor = if is_yarn {
-            0.1 * rope_factor.ln() + 1.0
+            rope_attn_factor * (0.1 * rope_factor.ln() + 1.0)
         } else {
-            1.0
+            rope_attn_factor
         };
         let yarn_beta_fast = gguf.get_f32(&format!("{pfx}.rope.scaling.yarn_beta_fast")).unwrap_or(32.0);
         let yarn_beta_slow = gguf.get_f32(&format!("{pfx}.rope.scaling.yarn_beta_slow")).unwrap_or(1.0);
@@ -580,13 +735,38 @@ impl LlmModel {
             .unwrap_or(4096) as usize;
         let rope_mode = match arch {
             ModelArch::Llama => 1,
-            _ => 0, // NeoX split-half for Qwen2, Qwen3, Qwen3MoE, LFM2MoE, gpt-oss
+            _ => 0, // NeoX split-half for Qwen2, Qwen3, Qwen3MoE, LFM2MoE, gpt-oss, Gemma2, Gemma3, Phi3
         };
+        let attn_scale = match arch {
+            ModelArch::Gemma2 if n_layers == 46 => 1.0 / ((dim / n_heads) as f32).sqrt(),
+            ModelArch::Gemma3 if n_layers == 62 => 1.0 / ((dim / n_heads) as f32).sqrt(),
+            _ => 1.0 / (head_dim as f32).sqrt(),
+        };
+        let attn_logit_softcap = if arch == ModelArch::Gemma2 {
+            gguf.get_f32(&format!("{pfx}.attn_logit_softcapping")).unwrap_or(50.0)
+        } else {
+            0.0
+        };
+        let final_logit_softcap = match arch {
+            ModelArch::Gemma2 => gguf.get_f32(&format!("{pfx}.final_logit_softcapping")).unwrap_or(30.0),
+            ModelArch::Gemma3 => gguf.get_f32(&format!("{pfx}.final_logit_softcapping")).unwrap_or(0.0),
+            _ => 0.0,
+        };
+        let embed_scale = match arch {
+            ModelArch::Gemma2 | ModelArch::Gemma3 => (dim as f32).sqrt(),
+            _ => 1.0,
+        };
+        let is_geglu = matches!(arch, ModelArch::Gemma2 | ModelArch::Gemma3);
+        let has_post_norms = matches!(arch, ModelArch::Gemma2 | ModelArch::Gemma3);
         let n_experts = gguf.get_u32(&format!("{pfx}.expert_count")).unwrap_or(0) as usize;
         let n_experts_used = gguf.get_u32(&format!("{pfx}.expert_used_count")).unwrap_or(0) as usize;
         let leading_dense_blocks = gguf.get_u32(&format!("{pfx}.leading_dense_block_count")).unwrap_or(0) as usize;
         let expert_gating_func = gguf.get_u32(&format!("{pfx}.expert_gating_func")).unwrap_or(1);
-        let sliding_window = gguf.get_u32(&format!("{pfx}.attention.sliding_window")).unwrap_or(0) as usize;
+        let sliding_window = match arch {
+            ModelArch::Phi3 => 0, // Matches llama.cpp phi3.cpp (Phi SWA disabled)
+            ModelArch::Gemma2 => gguf.get_u32(&format!("{pfx}.attention.sliding_window")).unwrap_or(4096) as usize,
+            _ => gguf.get_u32(&format!("{pfx}.attention.sliding_window")).unwrap_or(0) as usize,
+        };
         let shortconv_l_cache = gguf.get_u32(&format!("{pfx}.shortconv.l_cache")).unwrap_or(3) as usize;
 
         let cfg = ModelConfig {
@@ -598,10 +778,12 @@ impl LlmModel {
             n_heads,
             n_kv_heads,
             head_dim,
+            rope_dim,
             vocab_size,
             max_seq_len,
             rms_eps,
             rope_base,
+            rope_base_swa,
             rope_freq_scale,
             yarn_ext_factor,
             yarn_attn_factor,
@@ -609,6 +791,12 @@ impl LlmModel {
             yarn_beta_slow,
             rope_orig_ctx,
             rope_mode,
+            attn_scale,
+            attn_logit_softcap,
+            final_logit_softcap,
+            embed_scale,
+            is_geglu,
+            has_post_norms,
             n_experts,
             n_experts_used,
             leading_dense_blocks,
@@ -701,11 +889,35 @@ impl LlmModel {
         let lm_head = upload_weight_tensor_direct(&cuda, &mut direct_loader, &mut load_stage, &gguf, lm_head_name)?;
         let mut trunk_bytes: u64 = lm_head.buf.bytes as u64;
 
+        // Optional LongRoPE frequency factors (Phi-3 / Phi-4): select long if max_seq_len > rope_orig_ctx else short
+        let rope_factor_name = if cfg.max_seq_len > cfg.rope_orig_ctx && gguf.has_tensor("rope_factors_long.weight") {
+            Some("rope_factors_long.weight")
+        } else if gguf.has_tensor("rope_factors_short.weight") {
+            Some("rope_factors_short.weight")
+        } else if gguf.has_tensor("rope_freqs.weight") {
+            Some("rope_freqs.weight")
+        } else {
+            None
+        };
+        let (rope_factors_gpu, rope_factors_cpu) = if let Some(rf_name) = rope_factor_name {
+            let cpu_rf = read_f32_vec(&gguf, rf_name)?;
+            let gpu_rf = GpuBuf::from_f32(&cuda, &cpu_rf)?;
+            (Some(gpu_rf), Some(cpu_rf))
+        } else {
+            (None, None)
+        };
+
         // Allocate Scratch Buffers in VRAM first so budget accounting is exact
         let max_batch = opts.max_batch.max(1);
         let q_dim = cfg.n_heads * cfg.head_dim;
         let kv_dim = cfg.n_kv_heads * cfg.head_dim;
+        let has_any_fused_ffn = (0..cfg.n_layers).any(|l| {
+            !gguf.has_tensor(&format!("blk.{l}.ffn_gate.weight"))
+                && gguf.has_tensor(&format!("blk.{l}.ffn_up.weight"))
+                && gguf.tensor(&format!("blk.{l}.ffn_up.weight")).map_or(false, |t| t.dims.get(1).copied().unwrap_or(0) as usize == 2 * cfg.ffn_dim)
+        });
         let max_ffn = cfg.ffn_dim.max(cfg.expert_ffn_dim);
+        let up_elems = if has_any_fused_ffn { max_ffn.max(2 * cfg.ffn_dim) } else { max_ffn };
         let max_k = cfg.dim.max(q_dim).max(max_ffn);
         let q8_blocks = (max_k + 31) / 32;
 
@@ -713,14 +925,14 @@ impl LlmModel {
             max_batch,
             x: GpuBuf::alloc(&cuda, max_batch * cfg.dim * 4)?,
             xb: GpuBuf::alloc(&cuda, max_batch * cfg.dim * 4)?,
-            xb2: GpuBuf::alloc(&cuda, max_batch * cfg.dim.max(q_dim) * 4)?,
+            xb2: GpuBuf::alloc(&cuda, max_batch * cfg.dim.max(q_dim + 2 * kv_dim) * 4)?,
             q: GpuBuf::alloc(&cuda, max_batch * q_dim * 4)?,
             k: GpuBuf::alloc(&cuda, max_batch * kv_dim * 4)?,
             v: GpuBuf::alloc(&cuda, max_batch * kv_dim * 4)?,
             attn_out: GpuBuf::alloc(&cuda, max_batch * q_dim * 4)?,
             sc_in: GpuBuf::alloc(&cuda, max_batch * 3 * cfg.dim * 4)?,
             gate: GpuBuf::alloc(&cuda, max_batch * max_ffn * 4)?,
-            up: GpuBuf::alloc(&cuda, max_batch * max_ffn * 4)?,
+            up: GpuBuf::alloc(&cuda, max_batch * up_elems * 4)?,
             moe_acc: GpuBuf::alloc(&cuda, max_batch * cfg.dim * 4)?,
             moe_tmp: GpuBuf::alloc(&cuda, max_batch * cfg.dim * 4)?,
             router_out: GpuBuf::alloc(&cuda, max_batch * cfg.n_experts.max(1) * 4)?,
@@ -764,15 +976,16 @@ impl LlmModel {
         let mut layer_vram_needs = vec![0usize; cfg.n_layers];
         let mut total_dense_layers_vram = 0usize;
         for l in 0..cfg.n_layers {
-            let has_attn = gguf.has_tensor(&format!("blk.{l}.attn_q.weight"));
+            let has_attn = gguf.has_tensor(&format!("blk.{l}.attn_q.weight"))
+                || gguf.has_tensor(&format!("blk.{l}.attn_qkv.weight"));
             let is_shortconv = gguf.has_tensor(&format!("blk.{l}.shortconv.in_proj.weight"));
             let mut need = 64 * 1024usize; // CUDA allocations are 256B-aligned; 64 KiB cushion recovers ~3.5 MiB for boundary FFN split!
             for suffix in &[
-                "attn_q.weight", "attn_k.weight", "attn_v.weight", "attn_output.weight",
+                "attn_qkv.weight", "attn_q.weight", "attn_k.weight", "attn_v.weight", "attn_output.weight",
                 "shortconv.in_proj.weight", "shortconv.out_proj.weight",
                 "ffn_gate.weight", "ffn_up.weight", "ffn_down.weight",
                 "ffn_gate_inp.weight",
-                "attn_norm.weight", "ffn_norm.weight", "post_attention_norm.weight",
+                "attn_norm.weight", "ffn_norm.weight", "post_attention_norm.weight", "post_ffw_norm.weight",
                 "attn_q_norm.weight", "attn_k_norm.weight",
                 "attn_q.bias", "attn_k.bias", "attn_v.bias", "attn_output.bias",
                 "shortconv.conv.weight",
@@ -797,10 +1010,11 @@ impl LlmModel {
         // Only upload untied token_embd.weight to VRAM if the ENTIRE dense model fits in VRAM!
         // On hybrid 10B-24B dense models, keeping untied tok_emb on CPU frees ~377 MiB VRAM (+2 extra GPU layers!).
         let base_vram_used = cuda.allocated_vram.load(std::sync::atomic::Ordering::Relaxed).saturating_sub(vram_start);
-        let gpu_embed_supported = matches!(
-            tok_emb_info.ggml_type,
-            GgmlType::Q4K | GgmlType::Q6K | GgmlType::Q8_0 | GgmlType::Q4_0 | GgmlType::Q5_0
-        );
+        let gpu_embed_supported = match tok_emb_info.ggml_type {
+            GgmlType::Q4K | GgmlType::Q6K => (cfg.dim % 256) == 0,
+            GgmlType::Q8_0 | GgmlType::Q4_0 | GgmlType::Q5_0 => (cfg.dim % 32) == 0,
+            _ => false,
+        };
         let (tok_emb_gpu_ptr, _tok_emb_gpu_buf) = if lm_head_tied && gpu_embed_supported {
             (lm_head.buf.ptr, None)
         } else if cfg.n_experts == 0
@@ -838,9 +1052,11 @@ impl LlmModel {
         // into leftover RTX 3050 VRAM so ~99% of VRAM is utilized on 10B-24B dense models!
         let mut boundary_split_layer: Option<usize> = None;
         let mut boundary_split_ffn_gu = false;
-        if cfg.n_experts == 0 && !opts.force_cpu_only {
+        if cfg.n_experts == 0 && !opts.force_cpu_only && !cfg.has_post_norms {
             if let Some(bl) = first_cpu_layer {
-                if gguf.has_tensor(&format!("blk.{bl}.attn_q.weight")) {
+                if gguf.has_tensor(&format!("blk.{bl}.attn_q.weight"))
+                    && gguf.has_tensor(&format!("blk.{bl}.ffn_gate.weight"))
+                {
                     let kh = cfg.kv_heads_per_layer[bl].max(1);
                     let mut attn_need = 64 * 1024
                         + opts.kv_type_k.cache_bytes(cfg.max_seq_len, kh, cfg.head_dim)
@@ -892,7 +1108,8 @@ impl LlmModel {
         let mut cpu_kv_bytes = 0usize;
         let mut gpu_kv_bytes = 0usize;
         for l in 0..cfg.n_layers {
-            let has_attn = gguf.has_tensor(&format!("blk.{l}.attn_q.weight"));
+            let has_attn = gguf.has_tensor(&format!("blk.{l}.attn_q.weight"))
+                || gguf.has_tensor(&format!("blk.{l}.attn_qkv.weight"));
             let has_sc = gguf.has_tensor(&format!("blk.{l}.shortconv.in_proj.weight"));
             let kv_on_gpu = plan_gpu[l] || boundary_split_layer == Some(l);
             if has_attn {
@@ -954,18 +1171,26 @@ impl LlmModel {
             if !plan_gpu[l] {
                 n_cpu_dense_layers += 1;
                 let is_b = boundary_split_layer == Some(l);
-                let names = [
-                    format!("blk.{l}.attn_q.weight"),
-                    format!("blk.{l}.attn_k.weight"),
-                    format!("blk.{l}.attn_v.weight"),
-                    format!("blk.{l}.attn_output.weight"),
-                    format!("blk.{l}.ffn_gate.weight"),
-                    format!("blk.{l}.ffn_up.weight"),
-                    format!("blk.{l}.ffn_down.weight"),
+                let is_fqkv = gguf.has_tensor(&format!("blk.{l}.attn_qkv.weight"));
+                let is_ffup = !gguf.has_tensor(&format!("blk.{l}.ffn_gate.weight"));
+                let names: [Option<String>; 7] = [
+                    Some(if is_fqkv { format!("blk.{l}.attn_qkv.weight") } else { format!("blk.{l}.attn_q.weight") }),
+                    if is_fqkv { None } else { Some(format!("blk.{l}.attn_k.weight")) },
+                    if is_fqkv { None } else { Some(format!("blk.{l}.attn_v.weight")) },
+                    Some(format!("blk.{l}.attn_output.weight")),
+                    if is_ffup { None } else { Some(format!("blk.{l}.ffn_gate.weight")) },
+                    Some(format!("blk.{l}.ffn_up.weight")),
+                    Some(format!("blk.{l}.ffn_down.weight")),
                 ];
-                for (mi, nm) in names.iter().enumerate() {
+                for (mi, nm_opt) in names.iter().enumerate() {
                     let on_gpu = is_b && (mi < 4 || (boundary_split_ffn_gu && mi < 6));
-                    let nb = if on_gpu { 0 } else { gguf.tensor(nm)?.nbytes };
+                    let nb = if on_gpu {
+                        0
+                    } else if let Some(nm) = nm_opt {
+                        gguf.tensor(nm)?.nbytes
+                    } else {
+                        0
+                    };
                     max_cpu_mat_bytes[mi] = max_cpu_mat_bytes[mi].max(nb);
                     total_cpu_aligned_bytes += align_4k_pad(nb);
                 }
@@ -996,7 +1221,8 @@ impl LlmModel {
 
         for l in 0..cfg.n_layers {
             let is_moe_layer = cfg.n_experts > 0 && gguf.has_tensor(&format!("blk.{l}.ffn_gate_exps.weight"));
-            let has_attn = gguf.has_tensor(&format!("blk.{l}.attn_q.weight"));
+            let has_fused_qkv = gguf.has_tensor(&format!("blk.{l}.attn_qkv.weight"));
+            let has_attn = has_fused_qkv || gguf.has_tensor(&format!("blk.{l}.attn_q.weight"));
             let is_shortconv = gguf.has_tensor(&format!("blk.{l}.shortconv.in_proj.weight"));
 
             if plan_gpu[l] {
@@ -1008,15 +1234,20 @@ impl LlmModel {
                 };
                 let ffn_norm = upload_f32_tensor(&cuda, &gguf, &ffn_norm_name)?;
 
-                let (attn_q, attn_k, attn_v, attn_o) = if has_attn {
+                let (attn_qkv, attn_q, attn_k, attn_v, attn_o) = if has_fused_qkv {
+                    let qkv = upload_weight_tensor_direct(&cuda, &mut direct_loader, &mut load_stage, &gguf, &format!("blk.{l}.attn_qkv.weight"))?;
+                    let o = upload_weight_tensor_direct(&cuda, &mut direct_loader, &mut load_stage, &gguf, &format!("blk.{l}.attn_output.weight"))?;
+                    trunk_bytes += (qkv.buf.bytes + o.buf.bytes) as u64;
+                    (Some(qkv), None, None, None, Some(o))
+                } else if has_attn {
                     let q = upload_weight_tensor_direct(&cuda, &mut direct_loader, &mut load_stage, &gguf, &format!("blk.{l}.attn_q.weight"))?;
                     let k = upload_weight_tensor_direct(&cuda, &mut direct_loader, &mut load_stage, &gguf, &format!("blk.{l}.attn_k.weight"))?;
                     let v = upload_weight_tensor_direct(&cuda, &mut direct_loader, &mut load_stage, &gguf, &format!("blk.{l}.attn_v.weight"))?;
                     let o = upload_weight_tensor_direct(&cuda, &mut direct_loader, &mut load_stage, &gguf, &format!("blk.{l}.attn_output.weight"))?;
                     trunk_bytes += (q.buf.bytes + k.buf.bytes + v.buf.bytes + o.buf.bytes) as u64;
-                    (Some(q), Some(k), Some(v), Some(o))
+                    (None, Some(q), Some(k), Some(v), Some(o))
                 } else {
-                    (None, None, None, None)
+                    (None, None, None, None, None)
                 };
 
                 let opt_f32 = |suffix: &str| -> Result<Option<GpuBuf>, String> {
@@ -1034,6 +1265,8 @@ impl LlmModel {
                 let attn_q_norm = opt_f32("attn_q_norm.weight")?;
                 let attn_k_norm = opt_f32("attn_k_norm.weight")?;
                 let attn_sinks = opt_f32("attn_sinks.weight")?;
+                let attn_post_norm = if cfg.has_post_norms { opt_f32("post_attention_norm.weight")? } else { None };
+                let ffn_post_norm = if cfg.has_post_norms { opt_f32("post_ffw_norm.weight")? } else { None };
 
                 let (sc_in_proj, sc_conv_w, sc_out_proj) = if is_shortconv {
                     let inp = upload_weight_tensor_direct(&cuda, &mut direct_loader, &mut load_stage, &gguf, &format!("blk.{l}.shortconv.in_proj.weight"))?;
@@ -1045,12 +1278,19 @@ impl LlmModel {
                     (None, None, None)
                 };
 
+                let mut is_fused_ffn_up = false;
                 let (ffn_gate, ffn_up, ffn_down) = if !is_moe_layer && gguf.has_tensor(&format!("blk.{l}.ffn_gate.weight")) {
                     let g = upload_weight_tensor_direct(&cuda, &mut direct_loader, &mut load_stage, &gguf, &format!("blk.{l}.ffn_gate.weight"))?;
                     let u = upload_weight_tensor_direct(&cuda, &mut direct_loader, &mut load_stage, &gguf, &format!("blk.{l}.ffn_up.weight"))?;
                     let d = upload_weight_tensor_direct(&cuda, &mut direct_loader, &mut load_stage, &gguf, &format!("blk.{l}.ffn_down.weight"))?;
                     trunk_bytes += (g.buf.bytes + u.buf.bytes + d.buf.bytes) as u64;
                     (Some(g), Some(u), Some(d))
+                } else if !is_moe_layer && gguf.has_tensor(&format!("blk.{l}.ffn_up.weight")) {
+                    let u = upload_weight_tensor_direct(&cuda, &mut direct_loader, &mut load_stage, &gguf, &format!("blk.{l}.ffn_up.weight"))?;
+                    let d = upload_weight_tensor_direct(&cuda, &mut direct_loader, &mut load_stage, &gguf, &format!("blk.{l}.ffn_down.weight"))?;
+                    trunk_bytes += (u.buf.bytes + d.buf.bytes) as u64;
+                    is_fused_ffn_up = true;
+                    (None, Some(u), Some(d))
                 } else {
                     (None, None, None)
                 };
@@ -1123,10 +1363,11 @@ impl LlmModel {
                     }
                 }
 
-                let is_sliding_window = cfg.arch == ModelArch::GptOss && cfg.sliding_window > 0 && (l % 2 == 0);
+                let is_sliding_window = layer_is_swa(cfg.arch, cfg.sliding_window, l);
 
                 layers.push(LayerStorage::Gpu(DenseLayerGpu {
                     attn_norm,
+                    attn_qkv,
                     attn_q,
                     attn_q_bias,
                     attn_k,
@@ -1138,13 +1379,16 @@ impl LlmModel {
                     attn_q_norm,
                     attn_k_norm,
                     attn_sinks,
+                    attn_post_norm,
                     sc_in_proj,
                     sc_conv_w,
                     sc_out_proj,
                     ffn_norm,
+                    ffn_post_norm,
                     ffn_gate,
                     ffn_up,
                     ffn_down,
+                    is_fused_ffn_up,
                     moe_router,
                     moe_router_bias,
                     moe_exp_probs_b,
@@ -1168,6 +1412,7 @@ impl LlmModel {
                 // Tiered CPU/NVMe dense spillover layer (with optional Boundary Partial-Layer GPU Split!)
                 let is_boundary = boundary_split_layer == Some(l);
                 let has_b_ffn_gu = is_boundary && boundary_split_ffn_gu;
+                let is_sliding_window = layer_is_swa(cfg.arch, cfg.sliding_window, l);
 
                 let boundary_gpu = if is_boundary {
                     let opt_f32 = |suffix: &str| -> Result<Option<GpuBuf>, String> {
@@ -1195,6 +1440,7 @@ impl LlmModel {
                     };
                     Some(Box::new(DenseLayerGpu {
                         attn_norm,
+                        attn_qkv: None,
                         attn_q: Some(q),
                         attn_q_bias: opt_f32("attn_q.bias")?,
                         attn_k: Some(k),
@@ -1206,13 +1452,16 @@ impl LlmModel {
                         attn_q_norm: opt_f32("attn_q_norm.weight")?,
                         attn_k_norm: opt_f32("attn_k_norm.weight")?,
                         attn_sinks: opt_f32("attn_sinks.weight")?,
+                        attn_post_norm: None,
                         sc_in_proj: None,
                         sc_conv_w: None,
                         sc_out_proj: None,
                         ffn_norm,
+                        ffn_post_norm: None,
                         ffn_gate: fg,
                         ffn_up: fu,
                         ffn_down: None,
+                        is_fused_ffn_up: false,
                         moe_router: None,
                         moe_router_bias: None,
                         moe_exp_probs_b: None,
@@ -1226,7 +1475,7 @@ impl LlmModel {
                         moe_up_ty: GgmlType::F32,
                         moe_down_ty: GgmlType::F32,
                         moe_expert_locs: Vec::new(),
-                        is_sliding_window: false,
+                        is_sliding_window,
                         is_moe: false,
                         is_shortconv: false,
                         has_attn: true,
@@ -1235,24 +1484,42 @@ impl LlmModel {
                     None
                 };
 
-                let attn_q = gguf.tensor(&format!("blk.{l}.attn_q.weight"))?.clone();
-                let attn_k = gguf.tensor(&format!("blk.{l}.attn_k.weight"))?.clone();
-                let attn_v = gguf.tensor(&format!("blk.{l}.attn_v.weight"))?.clone();
+                let is_fused_qkv = has_fused_qkv;
+                let attn_q = if is_fused_qkv {
+                    gguf.tensor(&format!("blk.{l}.attn_qkv.weight"))?.clone()
+                } else {
+                    gguf.tensor(&format!("blk.{l}.attn_q.weight"))?.clone()
+                };
+                let attn_k = if is_fused_qkv {
+                    attn_q.clone()
+                } else {
+                    gguf.tensor(&format!("blk.{l}.attn_k.weight"))?.clone()
+                };
+                let attn_v = if is_fused_qkv {
+                    attn_q.clone()
+                } else {
+                    gguf.tensor(&format!("blk.{l}.attn_v.weight"))?.clone()
+                };
                 let attn_o = gguf.tensor(&format!("blk.{l}.attn_output.weight"))?.clone();
-                let ffn_gate = gguf.tensor(&format!("blk.{l}.ffn_gate.weight"))?.clone();
+                let is_fused_ffn_up = !gguf.has_tensor(&format!("blk.{l}.ffn_gate.weight"));
                 let ffn_up = gguf.tensor(&format!("blk.{l}.ffn_up.weight"))?.clone();
+                let ffn_gate = if is_fused_ffn_up {
+                    ffn_up.clone()
+                } else {
+                    gguf.tensor(&format!("blk.{l}.ffn_gate.weight"))?.clone()
+                };
                 let ffn_down = gguf.tensor(&format!("blk.{l}.ffn_down.weight"))?.clone();
                 let exact_lens = if has_b_ffn_gu {
                     [0, 0, 0, 0, 0, 0, ffn_down.nbytes]
                 } else if is_boundary {
-                    [0, 0, 0, 0, ffn_gate.nbytes, ffn_up.nbytes, ffn_down.nbytes]
+                    [0, 0, 0, 0, if is_fused_ffn_up { 0 } else { ffn_gate.nbytes }, ffn_up.nbytes, ffn_down.nbytes]
                 } else {
                     [
                         attn_q.nbytes,
-                        attn_k.nbytes,
-                        attn_v.nbytes,
+                        if is_fused_qkv { 0 } else { attn_k.nbytes },
+                        if is_fused_qkv { 0 } else { attn_v.nbytes },
                         attn_o.nbytes,
-                        ffn_gate.nbytes,
+                        if is_fused_ffn_up { 0 } else { ffn_gate.nbytes },
                         ffn_up.nbytes,
                         ffn_down.nbytes,
                     ]
@@ -1286,7 +1553,17 @@ impl LlmModel {
 
                 layers.push(LayerStorage::CpuTiered(DenseLayerCpuMeta {
                     attn_norm: read_f32_vec(&gguf, &format!("blk.{l}.attn_norm.weight"))?,
+                    attn_post_norm: if cfg.has_post_norms && gguf.has_tensor(&format!("blk.{l}.post_attention_norm.weight")) {
+                        Some(read_f32_vec(&gguf, &format!("blk.{l}.post_attention_norm.weight"))?)
+                    } else {
+                        None
+                    },
                     ffn_norm: read_f32_vec(&gguf, &format!("blk.{l}.ffn_norm.weight"))?,
+                    ffn_post_norm: if cfg.has_post_norms && gguf.has_tensor(&format!("blk.{l}.post_ffw_norm.weight")) {
+                        Some(read_f32_vec(&gguf, &format!("blk.{l}.post_ffw_norm.weight"))?)
+                    } else {
+                        None
+                    },
                     attn_q,
                     attn_k,
                     attn_v,
@@ -1300,6 +1577,9 @@ impl LlmModel {
                     ffn_gate,
                     ffn_up,
                     ffn_down,
+                    is_fused_qkv,
+                    is_fused_ffn_up,
+                    is_sliding_window,
                     boundary_gpu,
                     boundary_has_ffn_gu: has_b_ffn_gu,
                     ram_arena,
@@ -1429,6 +1709,8 @@ impl LlmModel {
             _tok_emb_gpu_buf,
             output_norm,
             lm_head,
+            rope_factors_gpu,
+            rope_factors_cpu,
             layers,
             gpu_layer_count,
             moe_whole_model_fits,
@@ -1449,7 +1731,7 @@ impl LlmModel {
             cpu_q8_x: vec![Vec::new(); max_batch],
             cpu_q8_mid: vec![Vec::new(); max_batch],
             cpu_gate: vec![0.0; max_batch * max_ffn],
-            cpu_up: vec![0.0; max_batch * max_ffn],
+            cpu_up: vec![0.0; max_batch * up_elems],
             cpu_down: vec![0.0; max_batch * dim],
             cpu_x_host: if has_cpu_dense { vec![0.0; max_batch * dim] } else { Vec::new() },
             cpu_xb: if has_cpu_dense { vec![0.0; max_batch * dim] } else { Vec::new() },
@@ -1843,6 +2125,9 @@ impl LlmModel {
                     self.kernels.rms_norm(&self.cuda, self.scratch.x.ptr, self.output_norm.ptr, self.scratch.xb.ptr, dim as i32, eps, 1, stream)?;
                 }
                 self.kernels.gemv(&self.cuda, self.lm_head.ty, self.lm_head.buf.ptr, self.scratch.xb.ptr, self.scratch.x_q8.ptr, self.scratch.logits.ptr, 0, self.cfg.vocab_size as i32, dim as i32, 1, false, stream)?;
+                if self.cfg.final_logit_softcap > 0.0 {
+                    self.kernels.logit_softcap(&self.cuda, self.scratch.logits.ptr, self.cfg.final_logit_softcap, self.cfg.vocab_size as i32, stream)?;
+                }
                 if greedy {
                     self.kernels.argmax(&self.cuda, self.scratch.logits.ptr, self.scratch.argmax_out.ptr, self.cfg.vocab_size as i32, 1, stream)?;
                     self.cuda.d2h_async(self.scratch.h_argmax.ptr, self.scratch.argmax_out.ptr, 4, stream)?;
@@ -1917,83 +2202,99 @@ impl LlmModel {
         let eps = self.cfg.rms_eps;
         let b_i32 = b_cnt as i32;
         let stream = self.cuda.compute_stream;
-        let aq = g.attn_q.as_ref().unwrap();
-        let ak = g.attn_k.as_ref().unwrap();
-        let av = g.attn_v.as_ref().unwrap();
         let ao = g.attn_o.as_ref().unwrap();
+        let layer_kv_heads = self.cfg.kv_heads_per_layer[l].max(1);
+        let q_dim = self.cfg.n_heads * head_dim;
+        let kv_dim = layer_kv_heads * head_dim;
 
-        if aq.ty.uses_q8_1_gpu() && ak.ty.uses_q8_1_gpu() && av.ty.uses_q8_1_gpu() {
-            self.kernels.rms_norm_and_q8_1(&self.cuda, self.scratch.x.ptr, g.attn_norm.ptr, 0, self.scratch.x_q8.ptr, dim as i32, eps, b_i32, stream)?;
+        if let Some(ref qkv) = g.attn_qkv {
+            if qkv.ty.uses_q8_1_gpu() {
+                self.kernels.rms_norm_and_q8_1(&self.cuda, self.scratch.x.ptr, g.attn_norm.ptr, 0, self.scratch.x_q8.ptr, dim as i32, eps, b_i32, stream)?;
+            } else {
+                self.kernels.rms_norm(&self.cuda, self.scratch.x.ptr, g.attn_norm.ptr, self.scratch.xb.ptr, dim as i32, eps, b_i32, stream)?;
+            }
+            self.kernels.gemv(&self.cuda, qkv.ty, qkv.buf.ptr, self.scratch.xb.ptr, self.scratch.x_q8.ptr, self.scratch.xb2.ptr, 0, qkv.rows as i32, dim as i32, b_i32, false, stream)?;
+            self.kernels.split_qkv_fused(&self.cuda, self.scratch.xb2.ptr, self.scratch.q.ptr, self.scratch.k.ptr, self.scratch.v.ptr, q_dim as i32, kv_dim as i32, b_i32, stream)?;
         } else {
-            self.kernels.rms_norm(&self.cuda, self.scratch.x.ptr, g.attn_norm.ptr, self.scratch.xb.ptr, dim as i32, eps, b_i32, stream)?;
-            if aq.ty.uses_q8_1_gpu() || ak.ty.uses_q8_1_gpu() || av.ty.uses_q8_1_gpu() {
-                self.kernels.quantize_q8_1(&self.cuda, self.scratch.xb.ptr, self.scratch.x_q8.ptr, dim as i32, b_i32, stream)?;
+            let aq = g.attn_q.as_ref().unwrap();
+            let ak = g.attn_k.as_ref().unwrap();
+            let av = g.attn_v.as_ref().unwrap();
+
+            if aq.ty.uses_q8_1_gpu() && ak.ty.uses_q8_1_gpu() && av.ty.uses_q8_1_gpu() {
+                self.kernels.rms_norm_and_q8_1(&self.cuda, self.scratch.x.ptr, g.attn_norm.ptr, 0, self.scratch.x_q8.ptr, dim as i32, eps, b_i32, stream)?;
+            } else {
+                self.kernels.rms_norm(&self.cuda, self.scratch.x.ptr, g.attn_norm.ptr, self.scratch.xb.ptr, dim as i32, eps, b_i32, stream)?;
+                if aq.ty.uses_q8_1_gpu() || ak.ty.uses_q8_1_gpu() || av.ty.uses_q8_1_gpu() {
+                    self.kernels.quantize_q8_1(&self.cuda, self.scratch.xb.ptr, self.scratch.x_q8.ptr, dim as i32, b_i32, stream)?;
+                }
+            }
+            if aq.ty == GgmlType::Q4K && ak.ty == GgmlType::Q4K && av.ty == GgmlType::Q4K {
+                self.kernels.gemv_qkv_q4_k(
+                    &self.cuda,
+                    aq.buf.ptr, ak.buf.ptr, av.buf.ptr,
+                    g.attn_q_bias.as_ref().map_or(0, |b| b.ptr),
+                    g.attn_k_bias.as_ref().map_or(0, |b| b.ptr),
+                    g.attn_v_bias.as_ref().map_or(0, |b| b.ptr),
+                    self.scratch.x_q8.ptr,
+                    self.scratch.q.ptr, self.scratch.k.ptr, self.scratch.v.ptr,
+                    aq.rows as i32, ak.rows as i32, av.rows as i32, dim as i32, b_i32, stream,
+                )?;
+            } else if aq.ty == GgmlType::Q6K && ak.ty == GgmlType::Q6K && av.ty == GgmlType::Q6K {
+                self.kernels.gemv_qkv_q6_k(
+                    &self.cuda,
+                    aq.buf.ptr, ak.buf.ptr, av.buf.ptr,
+                    g.attn_q_bias.as_ref().map_or(0, |b| b.ptr),
+                    g.attn_k_bias.as_ref().map_or(0, |b| b.ptr),
+                    g.attn_v_bias.as_ref().map_or(0, |b| b.ptr),
+                    self.scratch.x_q8.ptr,
+                    self.scratch.q.ptr, self.scratch.k.ptr, self.scratch.v.ptr,
+                    aq.rows as i32, ak.rows as i32, av.rows as i32, dim as i32, b_i32, stream,
+                )?;
+            } else if aq.ty == GgmlType::Q8_0 && ak.ty == GgmlType::Q8_0 && av.ty == GgmlType::Q8_0 {
+                self.kernels.gemv_qkv_q8_0(
+                    &self.cuda,
+                    aq.buf.ptr, ak.buf.ptr, av.buf.ptr,
+                    g.attn_q_bias.as_ref().map_or(0, |b| b.ptr),
+                    g.attn_k_bias.as_ref().map_or(0, |b| b.ptr),
+                    g.attn_v_bias.as_ref().map_or(0, |b| b.ptr),
+                    self.scratch.x_q8.ptr,
+                    self.scratch.q.ptr, self.scratch.k.ptr, self.scratch.v.ptr,
+                    aq.rows as i32, ak.rows as i32, av.rows as i32, dim as i32, b_i32, stream,
+                )?;
+            } else {
+                self.kernels.gemv(&self.cuda, aq.ty, aq.buf.ptr, self.scratch.xb.ptr, self.scratch.x_q8.ptr, self.scratch.q.ptr, g.attn_q_bias.as_ref().map_or(0, |b| b.ptr), aq.rows as i32, dim as i32, b_i32, false, stream)?;
+                self.kernels.gemv(&self.cuda, ak.ty, ak.buf.ptr, self.scratch.xb.ptr, self.scratch.x_q8.ptr, self.scratch.k.ptr, g.attn_k_bias.as_ref().map_or(0, |b| b.ptr), ak.rows as i32, dim as i32, b_i32, false, stream)?;
+                self.kernels.gemv(&self.cuda, av.ty, av.buf.ptr, self.scratch.xb.ptr, self.scratch.x_q8.ptr, self.scratch.v.ptr, g.attn_v_bias.as_ref().map_or(0, |b| b.ptr), av.rows as i32, dim as i32, b_i32, false, stream)?;
             }
         }
-        if aq.ty == GgmlType::Q4K && ak.ty == GgmlType::Q4K && av.ty == GgmlType::Q4K {
-            self.kernels.gemv_qkv_q4_k(
-                &self.cuda,
-                aq.buf.ptr, ak.buf.ptr, av.buf.ptr,
-                g.attn_q_bias.as_ref().map_or(0, |b| b.ptr),
-                g.attn_k_bias.as_ref().map_or(0, |b| b.ptr),
-                g.attn_v_bias.as_ref().map_or(0, |b| b.ptr),
-                self.scratch.x_q8.ptr,
-                self.scratch.q.ptr, self.scratch.k.ptr, self.scratch.v.ptr,
-                aq.rows as i32, ak.rows as i32, av.rows as i32, dim as i32, b_i32, stream,
-            )?;
-        } else if aq.ty == GgmlType::Q6K && ak.ty == GgmlType::Q6K && av.ty == GgmlType::Q6K {
-            self.kernels.gemv_qkv_q6_k(
-                &self.cuda,
-                aq.buf.ptr, ak.buf.ptr, av.buf.ptr,
-                g.attn_q_bias.as_ref().map_or(0, |b| b.ptr),
-                g.attn_k_bias.as_ref().map_or(0, |b| b.ptr),
-                g.attn_v_bias.as_ref().map_or(0, |b| b.ptr),
-                self.scratch.x_q8.ptr,
-                self.scratch.q.ptr, self.scratch.k.ptr, self.scratch.v.ptr,
-                aq.rows as i32, ak.rows as i32, av.rows as i32, dim as i32, b_i32, stream,
-            )?;
-        } else if aq.ty == GgmlType::Q8_0 && ak.ty == GgmlType::Q8_0 && av.ty == GgmlType::Q8_0 {
-            self.kernels.gemv_qkv_q8_0(
-                &self.cuda,
-                aq.buf.ptr, ak.buf.ptr, av.buf.ptr,
-                g.attn_q_bias.as_ref().map_or(0, |b| b.ptr),
-                g.attn_k_bias.as_ref().map_or(0, |b| b.ptr),
-                g.attn_v_bias.as_ref().map_or(0, |b| b.ptr),
-                self.scratch.x_q8.ptr,
-                self.scratch.q.ptr, self.scratch.k.ptr, self.scratch.v.ptr,
-                aq.rows as i32, ak.rows as i32, av.rows as i32, dim as i32, b_i32, stream,
-            )?;
-        } else {
-            self.kernels.gemv(&self.cuda, aq.ty, aq.buf.ptr, self.scratch.xb.ptr, self.scratch.x_q8.ptr, self.scratch.q.ptr, g.attn_q_bias.as_ref().map_or(0, |b| b.ptr), aq.rows as i32, dim as i32, b_i32, false, stream)?;
-            self.kernels.gemv(&self.cuda, ak.ty, ak.buf.ptr, self.scratch.xb.ptr, self.scratch.x_q8.ptr, self.scratch.k.ptr, g.attn_k_bias.as_ref().map_or(0, |b| b.ptr), ak.rows as i32, dim as i32, b_i32, false, stream)?;
-            self.kernels.gemv(&self.cuda, av.ty, av.buf.ptr, self.scratch.xb.ptr, self.scratch.x_q8.ptr, self.scratch.v.ptr, g.attn_v_bias.as_ref().map_or(0, |b| b.ptr), av.rows as i32, dim as i32, b_i32, false, stream)?;
-        }
 
-        let layer_kv_heads = self.cfg.kv_heads_per_layer[l].max(1);
         let kc = self.kv.k_layers[l].as_ref().unwrap();
         let vc = self.kv.v_layers[l].as_ref().unwrap();
+        let freq_base = layer_rope_base(&self.cfg, l);
+        let freq_scale = layer_rope_freq_scale(&self.cfg, l);
 
-        // Wave 7A: Fused Q-Norm + K-Norm + RoPE + FP16 KV-Cache Update (1 launch instead of 4!)
-        self.kernels.qk_norm_rope_kv_update_f16(
+        // Wave 7A: Fused Q-Norm + K-Norm + (Partial/Long)RoPE + FP16 KV-Cache Update (1 launch instead of 4!)
+        self.kernels.qk_norm_rope_kv_update_f16_ex(
             &self.cuda,
             self.scratch.q.ptr,
             self.scratch.k.ptr,
             self.scratch.v.ptr,
             g.attn_q_norm.as_ref().map_or(0, |qn| qn.ptr),
             g.attn_k_norm.as_ref().map_or(0, |kn| kn.ptr),
+            self.rope_factors_gpu.as_ref().map_or(0, |rf| rf.ptr),
             kc.ptr,
             vc.ptr,
             self.cfg.n_heads as i32,
             layer_kv_heads as i32,
             head_dim as i32,
-            head_dim as i32,
+            self.cfg.rope_dim as i32,
             eps,
             start_pos as i32,
             d_pos_ptr,
             self.kv.max_seq as i32,
             b_i32,
-            self.cfg.rope_base,
-            self.cfg.rope_freq_scale,
+            freq_base,
+            freq_scale,
             self.cfg.yarn_ext_factor,
             self.cfg.yarn_attn_factor,
             self.cfg.yarn_beta_fast,
@@ -2006,10 +2307,10 @@ impl LlmModel {
         )?;
 
         let win = if g.is_sliding_window { self.cfg.sliding_window as i32 } else { 0 };
-        let scale = 1.0 / (head_dim as f32).sqrt();
+        let scale = self.cfg.attn_scale;
         // Wave 7A: Fused GQA Attention + Direct Q8_1 Quantize (eliminates quantize_q8_1 launch & attn_out round-trip!)
         let fuse_q8 = ao.ty.uses_q8_1_gpu() && (head_dim & 31) == 0;
-        self.kernels.gqa_attention_f16(
+        self.kernels.gqa_attention_f16_softcap(
             &self.cuda,
             self.scratch.q.ptr,
             kc.ptr,
@@ -2025,6 +2326,7 @@ impl LlmModel {
             d_pos_ptr,
             win,
             scale,
+            self.cfg.attn_logit_softcap,
             b_i32,
             self.kv.k_type.code(),
             self.kv.v_type.code(),
@@ -2034,7 +2336,13 @@ impl LlmModel {
         if ao.ty.uses_q8_1_gpu() && !fuse_q8 {
             self.kernels.quantize_q8_1(&self.cuda, self.scratch.attn_out.ptr, self.scratch.x_q8.ptr, ao.cols as i32, b_i32, stream)?;
         }
-        self.kernels.gemv(&self.cuda, ao.ty, ao.buf.ptr, self.scratch.attn_out.ptr, self.scratch.x_q8.ptr, self.scratch.x.ptr, g.attn_o_bias.as_ref().map_or(0, |b| b.ptr), ao.rows as i32, ao.cols as i32, b_i32, true, stream)?;
+        if let Some(ref pn) = g.attn_post_norm {
+            self.kernels.gemv(&self.cuda, ao.ty, ao.buf.ptr, self.scratch.attn_out.ptr, self.scratch.x_q8.ptr, self.scratch.xb.ptr, g.attn_o_bias.as_ref().map_or(0, |b| b.ptr), ao.rows as i32, ao.cols as i32, b_i32, false, stream)?;
+            self.kernels.rms_norm(&self.cuda, self.scratch.xb.ptr, pn.ptr, self.scratch.xb2.ptr, dim as i32, eps, b_i32, stream)?;
+            self.kernels.vec_add(&self.cuda, self.scratch.x.ptr, self.scratch.xb2.ptr, (b_cnt * dim) as i32, stream)?;
+        } else {
+            self.kernels.gemv(&self.cuda, ao.ty, ao.buf.ptr, self.scratch.attn_out.ptr, self.scratch.x_q8.ptr, self.scratch.x.ptr, g.attn_o_bias.as_ref().map_or(0, |b| b.ptr), ao.rows as i32, ao.cols as i32, b_i32, true, stream)?;
+        }
         Ok(())
     }
 
@@ -2125,31 +2433,58 @@ impl LlmModel {
             self.kernels.gemv(&self.cuda, outp.ty, outp.buf.ptr, self.scratch.xb2.ptr, self.scratch.x_q8.ptr, self.scratch.x.ptr, 0, dim as i32, dim as i32, b_i32, true, stream)?;
         }
 
-        // Pre-FFN RMSNorm + FFN (fused RMSNorm+Q8_1 and fused SwiGLU+Q8_1!)
+        // Pre-FFN RMSNorm + FFN (fused RMSNorm+Q8_1 and fused SwiGLU/GeGLU+Q8_1!)
         if !g.is_moe {
-            let fg = g.ffn_gate.as_ref().unwrap();
             let fu = g.ffn_up.as_ref().unwrap();
             let fd = g.ffn_down.as_ref().unwrap();
-            if fg.ty.uses_q8_1_gpu() && fu.ty.uses_q8_1_gpu() {
-                self.kernels.rms_norm_and_q8_1(&self.cuda, self.scratch.x.ptr, g.ffn_norm.ptr, 0, self.scratch.x_q8.ptr, dim as i32, eps, b_i32, stream)?;
+            if g.is_fused_ffn_up {
+                // Phi-3 / Phi-4: fused [gate | up] in `ffn_up` [dim, 2 * ffn_dim]
+                if fu.ty.uses_q8_1_gpu() {
+                    self.kernels.rms_norm_and_q8_1(&self.cuda, self.scratch.x.ptr, g.ffn_norm.ptr, 0, self.scratch.x_q8.ptr, dim as i32, eps, b_i32, stream)?;
+                } else {
+                    self.kernels.rms_norm(&self.cuda, self.scratch.x.ptr, g.ffn_norm.ptr, self.scratch.xb.ptr, dim as i32, eps, b_i32, stream)?;
+                }
+                self.kernels.gemv(&self.cuda, fu.ty, fu.buf.ptr, self.scratch.xb.ptr, self.scratch.x_q8.ptr, self.scratch.up.ptr, 0, fu.rows as i32, dim as i32, b_i32, false, stream)?;
+                if fd.ty.uses_q8_1_gpu() {
+                    self.kernels.swiglu_fused_and_q8_1(&self.cuda, self.scratch.up.ptr, self.scratch.x_q8.ptr, fd.cols as i32, b_i32, stream)?;
+                } else {
+                    self.kernels.swiglu_fused(&self.cuda, self.scratch.up.ptr, self.scratch.gate.ptr, fd.cols as i32, b_i32, stream)?;
+                }
             } else {
-                self.kernels.rms_norm(&self.cuda, self.scratch.x.ptr, g.ffn_norm.ptr, self.scratch.xb.ptr, dim as i32, eps, b_i32, stream)?;
-                if fg.ty.uses_q8_1_gpu() || fu.ty.uses_q8_1_gpu() {
-                    self.kernels.quantize_q8_1(&self.cuda, self.scratch.xb.ptr, self.scratch.x_q8.ptr, dim as i32, b_i32, stream)?;
+                let fg = g.ffn_gate.as_ref().unwrap();
+                if fg.ty.uses_q8_1_gpu() && fu.ty.uses_q8_1_gpu() {
+                    self.kernels.rms_norm_and_q8_1(&self.cuda, self.scratch.x.ptr, g.ffn_norm.ptr, 0, self.scratch.x_q8.ptr, dim as i32, eps, b_i32, stream)?;
+                } else {
+                    self.kernels.rms_norm(&self.cuda, self.scratch.x.ptr, g.ffn_norm.ptr, self.scratch.xb.ptr, dim as i32, eps, b_i32, stream)?;
+                    if fg.ty.uses_q8_1_gpu() || fu.ty.uses_q8_1_gpu() {
+                        self.kernels.quantize_q8_1(&self.cuda, self.scratch.xb.ptr, self.scratch.x_q8.ptr, dim as i32, b_i32, stream)?;
+                    }
+                }
+                if b_cnt == 1 && fg.ty == GgmlType::Q4K && fu.ty == GgmlType::Q4K {
+                    self.kernels.gemv_gate_up_dual_q4_k_b1(&self.cuda, fg.buf.ptr, fu.buf.ptr, self.scratch.x_q8.ptr, self.scratch.gate.ptr, self.scratch.up.ptr, fg.rows as i32, dim as i32, stream)?;
+                } else {
+                    self.kernels.gemv(&self.cuda, fg.ty, fg.buf.ptr, self.scratch.xb.ptr, self.scratch.x_q8.ptr, self.scratch.gate.ptr, 0, fg.rows as i32, dim as i32, b_i32, false, stream)?;
+                    self.kernels.gemv(&self.cuda, fu.ty, fu.buf.ptr, self.scratch.xb.ptr, self.scratch.x_q8.ptr, self.scratch.up.ptr, 0, fu.rows as i32, dim as i32, b_i32, false, stream)?;
+                }
+                if self.cfg.is_geglu {
+                    if fd.ty.uses_q8_1_gpu() {
+                        self.kernels.geglu_and_q8_1(&self.cuda, self.scratch.gate.ptr, self.scratch.up.ptr, self.scratch.x_q8.ptr, fg.rows as i32, b_i32, stream)?;
+                    } else {
+                        self.kernels.geglu(&self.cuda, self.scratch.gate.ptr, self.scratch.up.ptr, (b_cnt * fg.rows) as i32, stream)?;
+                    }
+                } else if fd.ty.uses_q8_1_gpu() {
+                    self.kernels.swiglu_and_q8_1(&self.cuda, self.scratch.gate.ptr, self.scratch.up.ptr, self.scratch.x_q8.ptr, fg.rows as i32, b_i32, stream)?;
+                } else {
+                    self.kernels.swiglu(&self.cuda, self.scratch.gate.ptr, self.scratch.up.ptr, (b_cnt * fg.rows) as i32, stream)?;
                 }
             }
-            if b_cnt == 1 && fg.ty == GgmlType::Q4K && fu.ty == GgmlType::Q4K {
-                self.kernels.gemv_gate_up_dual_q4_k_b1(&self.cuda, fg.buf.ptr, fu.buf.ptr, self.scratch.x_q8.ptr, self.scratch.gate.ptr, self.scratch.up.ptr, fg.rows as i32, dim as i32, stream)?;
+            if let Some(ref pn) = g.ffn_post_norm {
+                self.kernels.gemv(&self.cuda, fd.ty, fd.buf.ptr, self.scratch.gate.ptr, self.scratch.x_q8.ptr, self.scratch.xb.ptr, 0, dim as i32, fd.cols as i32, b_i32, false, stream)?;
+                self.kernels.rms_norm(&self.cuda, self.scratch.xb.ptr, pn.ptr, self.scratch.xb2.ptr, dim as i32, eps, b_i32, stream)?;
+                self.kernels.vec_add(&self.cuda, self.scratch.x.ptr, self.scratch.xb2.ptr, (b_cnt * dim) as i32, stream)?;
             } else {
-                self.kernels.gemv(&self.cuda, fg.ty, fg.buf.ptr, self.scratch.xb.ptr, self.scratch.x_q8.ptr, self.scratch.gate.ptr, 0, fg.rows as i32, dim as i32, b_i32, false, stream)?;
-                self.kernels.gemv(&self.cuda, fu.ty, fu.buf.ptr, self.scratch.xb.ptr, self.scratch.x_q8.ptr, self.scratch.up.ptr, 0, fu.rows as i32, dim as i32, b_i32, false, stream)?;
+                self.kernels.gemv(&self.cuda, fd.ty, fd.buf.ptr, self.scratch.gate.ptr, self.scratch.x_q8.ptr, self.scratch.x.ptr, 0, dim as i32, fd.cols as i32, b_i32, true, stream)?;
             }
-            if fd.ty.uses_q8_1_gpu() {
-                self.kernels.swiglu_and_q8_1(&self.cuda, self.scratch.gate.ptr, self.scratch.up.ptr, self.scratch.x_q8.ptr, fg.rows as i32, b_i32, stream)?;
-            } else {
-                self.kernels.swiglu(&self.cuda, self.scratch.gate.ptr, self.scratch.up.ptr, (b_cnt * fg.rows) as i32, stream)?;
-            }
-            self.kernels.gemv(&self.cuda, fd.ty, fd.buf.ptr, self.scratch.gate.ptr, self.scratch.x_q8.ptr, self.scratch.x.ptr, 0, dim as i32, fd.cols as i32, b_i32, true, stream)?;
         } else {
             // MoE: need BOTH xb (for F32 router + CPU experts) AND x_q8 (for GPU VRAM hot experts)!
             let r = g.moe_router.as_ref().unwrap();
@@ -2265,7 +2600,12 @@ impl LlmModel {
                 let emb_raw = self.gguf.tensor_bytes(&self.tok_emb_info);
                 let tid = (tokens[0] as usize).min(self.cfg.vocab_size - 1);
                 let src = &emb_raw[tid * emb_row_bytes..(tid + 1) * emb_row_bytes];
-                dequantize_row(self.tok_emb_info.ggml_type, src, &mut self.scratch.h_x.as_f32_mut_slice()[..dim]);
+                let row = &mut self.scratch.h_x.as_f32_mut_slice()[..dim];
+                dequantize_row(self.tok_emb_info.ggml_type, src, row);
+                if self.cfg.embed_scale != 1.0 {
+                    let s = self.cfg.embed_scale;
+                    for v in row.iter_mut() { *v *= s; }
+                }
                 self.cuda.h2d_async(self.scratch.x.ptr, self.scratch.h_x.ptr, dim * 4, stream)?;
                 self.cuda.h2d_async(self.scratch.d_pos.ptr, self.scratch.h_pos.ptr, 4, stream)?;
             }
@@ -2282,6 +2622,9 @@ impl LlmModel {
                 if use_gpu_emb {
                     let d_tok_ptr = self.scratch.d_pos.ptr + 4;
                     self.kernels.embed_lookup(&self.cuda, self.tok_emb_info.ggml_type, self.tok_emb_gpu_ptr, d_tok_ptr, self.scratch.x.ptr, dim as i32, stream)?;
+                    if self.cfg.embed_scale != 1.0 {
+                        self.kernels.vec_scale(&self.cuda, self.scratch.x.ptr, self.cfg.embed_scale, dim as i32, stream)?;
+                    }
                 }
                 for l in 0..n_layers {
                     self.launch_gpu_layer_trunk(l, 1, 0, self.scratch.d_pos.ptr, false, false)?;
@@ -2292,6 +2635,9 @@ impl LlmModel {
                     self.kernels.rms_norm(&self.cuda, self.scratch.x.ptr, self.output_norm.ptr, self.scratch.xb.ptr, dim as i32, eps, 1, stream)?;
                 }
                 self.kernels.gemv(&self.cuda, self.lm_head.ty, self.lm_head.buf.ptr, self.scratch.xb.ptr, self.scratch.x_q8.ptr, self.scratch.logits.ptr, 0, self.cfg.vocab_size as i32, dim as i32, 1, false, stream)?;
+                if self.cfg.final_logit_softcap > 0.0 {
+                    self.kernels.logit_softcap(&self.cuda, self.scratch.logits.ptr, self.cfg.final_logit_softcap, self.cfg.vocab_size as i32, stream)?;
+                }
                 if greedy_gpu_only {
                     self.kernels.argmax(&self.cuda, self.scratch.logits.ptr, self.scratch.argmax_out.ptr, self.cfg.vocab_size as i32, 1, stream)?;
                     self.cuda.d2h_async(self.scratch.h_argmax.ptr, self.scratch.argmax_out.ptr, 4, stream)?;
@@ -2345,6 +2691,10 @@ impl LlmModel {
                     let src = &emb_raw[tid * emb_row_bytes..(tid + 1) * emb_row_bytes];
                     dequantize_row(self.tok_emb_info.ggml_type, src, &mut h_x[bi * dim..(bi + 1) * dim]);
                 }
+                if self.cfg.embed_scale != 1.0 {
+                    let s = self.cfg.embed_scale;
+                    for v in &mut h_x[..b_cnt * dim] { *v *= s; }
+                }
             }
             unsafe { *(self.scratch.h_pos.ptr as *mut i32) = start_pos as i32; }
             self.cuda.h2d_async(self.scratch.x.ptr, self.scratch.h_x.ptr, b_cnt * dim * 4, stream)?;
@@ -2363,6 +2713,9 @@ impl LlmModel {
                     self.kernels.rms_norm(&self.cuda, self.scratch.x.ptr, self.output_norm.ptr, self.scratch.xb.ptr, dim as i32, eps, b_i32, stream)?;
                 }
                 self.kernels.gemv(&self.cuda, self.lm_head.ty, self.lm_head.buf.ptr, self.scratch.xb.ptr, self.scratch.x_q8.ptr, self.scratch.logits.ptr, 0, self.cfg.vocab_size as i32, dim as i32, b_i32, false, stream)?;
+                if self.cfg.final_logit_softcap > 0.0 {
+                    self.kernels.logit_softcap(&self.cuda, self.scratch.logits.ptr, self.cfg.final_logit_softcap, (b_cnt * self.cfg.vocab_size) as i32, stream)?;
+                }
                 if greedy_gpu_only {
                     self.kernels.argmax(&self.cuda, self.scratch.logits.ptr, self.scratch.argmax_out.ptr, self.cfg.vocab_size as i32, b_i32, stream)?;
                     self.cuda.d2h_async(self.scratch.h_argmax.ptr, self.scratch.argmax_out.ptr, b_cnt * 4, stream)?;
@@ -2417,6 +2770,10 @@ impl LlmModel {
                         &mut self.cpu_x_host[bi * dim..(bi + 1) * dim],
                     );
                 }
+                if self.cfg.embed_scale != 1.0 {
+                    let s = self.cfg.embed_scale;
+                    for v in &mut self.cpu_x_host[..b_cnt * dim] { *v *= s; }
+                }
                 if first_cpu_is_nvme {
                     self.dense_io_worker.as_mut().unwrap().submit_layer(
                         &self.layers,
@@ -2449,6 +2806,10 @@ impl LlmModel {
                                 let src = &emb_raw[tid * emb_row_bytes..(tid + 1) * emb_row_bytes];
                                 dequantize_row(self.tok_emb_info.ggml_type, src, &mut h_x[bi * dim..(bi + 1) * dim]);
                             }
+                            if self.cfg.embed_scale != 1.0 {
+                                let s = self.cfg.embed_scale;
+                                for v in &mut h_x[..b_cnt * dim] { *v *= s; }
+                            }
                         }
                         self.cuda.h2d_async(self.scratch.x.ptr, self.scratch.h_x.ptr, b_cnt * dim * 4, stream)?;
                         self.cuda.h2d_async(self.scratch.d_pos.ptr, self.scratch.h_pos.ptr, 4, stream)?;
@@ -2468,6 +2829,9 @@ impl LlmModel {
                                 dim as i32,
                                 stream,
                             )?;
+                            if self.cfg.embed_scale != 1.0 {
+                                self.kernels.vec_scale(&self.cuda, self.scratch.x.ptr, self.cfg.embed_scale, dim as i32, stream)?;
+                            }
                         }
                         for l in 0..gpu_n {
                             self.launch_gpu_layer_trunk(l, b_cnt, 0, self.scratch.d_pos.ptr, false, false)?;
@@ -2493,6 +2857,10 @@ impl LlmModel {
                             let tid = (tok as usize).min(self.cfg.vocab_size - 1);
                             let src = &emb_raw[tid * emb_row_bytes..(tid + 1) * emb_row_bytes];
                             dequantize_row(self.tok_emb_info.ggml_type, src, &mut h_x[bi * dim..(bi + 1) * dim]);
+                        }
+                        if self.cfg.embed_scale != 1.0 {
+                            let s = self.cfg.embed_scale;
+                            for v in &mut h_x[..b_cnt * dim] { *v *= s; }
                         }
                     }
                     self.cuda.h2d_async(self.scratch.x.ptr, self.scratch.h_x.ptr, b_cnt * dim * 4, stream)?;
@@ -2545,6 +2913,9 @@ impl LlmModel {
                         self.kernels.rms_norm(&self.cuda, self.scratch.x.ptr, self.output_norm.ptr, self.scratch.xb.ptr, dim as i32, eps, b_i32, stream)?;
                     }
                     self.kernels.gemv(&self.cuda, self.lm_head.ty, self.lm_head.buf.ptr, self.scratch.xb.ptr, self.scratch.x_q8.ptr, self.scratch.logits.ptr, 0, self.cfg.vocab_size as i32, dim as i32, b_i32, false, stream)?;
+                    if self.cfg.final_logit_softcap > 0.0 {
+                        self.kernels.logit_softcap(&self.cuda, self.scratch.logits.ptr, self.cfg.final_logit_softcap, (b_cnt * self.cfg.vocab_size) as i32, stream)?;
+                    }
                     if greedy_gpu_only {
                         self.kernels.argmax(&self.cuda, self.scratch.logits.ptr, self.scratch.argmax_out.ptr, self.cfg.vocab_size as i32, b_i32, stream)?;
                         self.cuda.d2h_async(self.scratch.h_argmax.ptr, self.scratch.argmax_out.ptr, b_cnt * 4, stream)?;
@@ -2584,6 +2955,9 @@ impl LlmModel {
                     self.kernels.rms_norm(&self.cuda, self.scratch.x.ptr, self.output_norm.ptr, self.scratch.xb.ptr, dim as i32, eps, n_logit_rows as i32, stream)?;
                 }
                 self.kernels.gemv(&self.cuda, self.lm_head.ty, self.lm_head.buf.ptr, self.scratch.xb.ptr, self.scratch.x_q8.ptr, self.scratch.logits.ptr, 0, self.cfg.vocab_size as i32, dim as i32, n_logit_rows as i32, false, stream)?;
+                if self.cfg.final_logit_softcap > 0.0 {
+                    self.kernels.logit_softcap(&self.cuda, self.scratch.logits.ptr, self.cfg.final_logit_softcap, (n_logit_rows * self.cfg.vocab_size) as i32, stream)?;
+                }
                 self.kv.pos = start_pos + b_cnt;
                 if greedy_gpu_only {
                     self.kernels.argmax(&self.cuda, self.scratch.logits.ptr, self.scratch.argmax_out.ptr, self.cfg.vocab_size as i32, n_logit_rows as i32, stream)?;
@@ -2626,6 +3000,10 @@ impl LlmModel {
                 let tid = (tok as usize).min(self.cfg.vocab_size - 1);
                 let src = &emb_raw[tid * emb_row_bytes..(tid + 1) * emb_row_bytes];
                 dequantize_row(self.tok_emb_info.ggml_type, src, &mut h_x[bi * dim..(bi + 1) * dim]);
+            }
+            if self.cfg.embed_scale != 1.0 {
+                let s = self.cfg.embed_scale;
+                for v in &mut h_x[..b_cnt * dim] { *v *= s; }
             }
         }
         self.cuda.h2d_async(self.scratch.x.ptr, self.scratch.h_x.ptr, b_cnt * dim * 4, stream)?;
@@ -2721,6 +3099,9 @@ impl LlmModel {
                     self.kernels.rms_norm(&self.cuda, self.scratch.x.ptr, self.output_norm.ptr, self.scratch.xb.ptr, dim as i32, eps, b_i32, stream)?;
                 }
                 self.kernels.gemv(&self.cuda, self.lm_head.ty, self.lm_head.buf.ptr, self.scratch.xb.ptr, self.scratch.x_q8.ptr, self.scratch.logits.ptr, 0, self.cfg.vocab_size as i32, dim as i32, b_i32, false, stream)?;
+                if self.cfg.final_logit_softcap > 0.0 {
+                    self.kernels.logit_softcap(&self.cuda, self.scratch.logits.ptr, self.cfg.final_logit_softcap, (b_cnt * self.cfg.vocab_size) as i32, stream)?;
+                }
                 if greedy_gpu_only {
                     self.kernels.argmax(&self.cuda, self.scratch.logits.ptr, self.scratch.argmax_out.ptr, self.cfg.vocab_size as i32, b_i32, stream)?;
                     self.cuda.d2h_async(self.scratch.h_argmax.ptr, self.scratch.argmax_out.ptr, b_cnt * 4, stream)?;
@@ -2767,11 +3148,17 @@ impl LlmModel {
                 self.kernels.quantize_q8_1(&self.cuda, last_x, self.scratch.x_q8.ptr, dim as i32, 1, stream)?;
             }
             self.kernels.gemv(&self.cuda, self.lm_head.ty, self.lm_head.buf.ptr, last_x, self.scratch.x_q8.ptr, self.scratch.logits.ptr, 0, self.cfg.vocab_size as i32, dim as i32, 1, false, stream)?;
+            if self.cfg.final_logit_softcap > 0.0 {
+                self.kernels.logit_softcap(&self.cuda, self.scratch.logits.ptr, self.cfg.final_logit_softcap, self.cfg.vocab_size as i32, stream)?;
+            }
         } else {
             if self.lm_head.ty.uses_q8_1_gpu() {
                 self.kernels.quantize_q8_1(&self.cuda, self.scratch.xb.ptr, self.scratch.x_q8.ptr, dim as i32, b_i32, stream)?;
             }
             self.kernels.gemv(&self.cuda, self.lm_head.ty, self.lm_head.buf.ptr, self.scratch.xb.ptr, self.scratch.x_q8.ptr, self.scratch.logits.ptr, 0, self.cfg.vocab_size as i32, dim as i32, b_i32, false, stream)?;
+            if self.cfg.final_logit_softcap > 0.0 {
+                self.kernels.logit_softcap(&self.cuda, self.scratch.logits.ptr, self.cfg.final_logit_softcap, (b_cnt * self.cfg.vocab_size) as i32, stream)?;
+            }
         }
 
         self.kv.pos = start_pos + b_cnt;
@@ -2849,7 +3236,8 @@ impl LlmModel {
         let stream = self.cuda.compute_stream;
 
         // 1. Top-K Expert Routing & Unique Expert Grouping across all B tokens
-        let mut expert_routes: HashMap<usize, Vec<(usize, f32)>> = HashMap::with_capacity(top_k * b_cnt);
+        // Use BTreeMap so expert iteration, accumulation, and NVMe offset order are 100% deterministic!
+        let mut expert_routes: BTreeMap<usize, Vec<(usize, f32)>> = BTreeMap::new();
         let gating_func = self.cfg.expert_gating_func;
         let is_gpt_oss = self.cfg.arch == ModelArch::GptOss;
         let is_lfm2 = self.cfg.arch == ModelArch::Lfm2Moe;
@@ -2870,7 +3258,7 @@ impl LlmModel {
                         let sb = p + exp_bias.map_or(0.0, |eb| eb[e]);
                         sel_scores[e] = (e, sb);
                     }
-                    sel_scores.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
+                    sel_scores.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
                     let mut wsum = 0.0f32;
                     for k in 0..top_k {
                         wsum += scores[sel_scores[k].0];
@@ -2885,7 +3273,7 @@ impl LlmModel {
                     for e in 0..n_exp {
                         sel_scores[e] = (e, row[e]);
                     }
-                    sel_scores.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
+                    sel_scores.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
                     let max_v = sel_scores[0].1;
                     let mut wsum = 0.0f32;
                     let mut top_w = [0.0f32; 16];
@@ -2912,7 +3300,7 @@ impl LlmModel {
                     for e in 0..n_exp {
                         sel_scores[e] = (e, scores[e] * inv_all);
                     }
-                    sel_scores.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
+                    sel_scores.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
                     let mut wsum = 0.0f32;
                     for k in 0..top_k {
                         wsum += sel_scores[k].1;
@@ -3830,7 +4218,9 @@ impl LlmModel {
         let q_dim = n_heads * hd;
         let ffn_dim = self.cfg.ffn_dim;
         let eps = self.cfg.rms_eps;
-        let scale = 1.0 / (hd as f32).sqrt();
+        let scale = self.cfg.attn_scale;
+        let softcap = self.cfg.attn_logit_softcap;
+        let is_geglu = self.cfg.is_geglu;
         let has_vnni = self.cpu_pool.has_vnni;
 
         let mut in_flight_slot: Option<(usize, usize)> = if pre_submitted_first {
@@ -3978,6 +4368,7 @@ impl LlmModel {
 
             // BARRIER 1: Fused Q + K + V MatMul in a single thread-pool dispatch!
             {
+                let is_fused_qkv = meta.is_fused_qkv;
                 let q_ty = meta.attn_q.ggml_type;
                 let k_ty = meta.attn_k.ggml_type;
                 let v_ty = meta.attn_v.ggml_type;
@@ -4014,7 +4405,21 @@ impl LlmModel {
                     let kb = k_ptr as *mut f32;
                     let vb = v_ptr as *mut f32;
 
-                    if b_cnt == 1 {
+                    if is_fused_qkv {
+                        for gr in r0..r1 {
+                            vec_dot_quant_multi_dispatched(has_vnni, q_ty, &q_w[gr * q_rb..(gr + 1) * q_rb], xfs, xqs, &mut tmp[..b_cnt]);
+                            if gr < q_dim {
+                                let r = gr;
+                                for bi in 0..b_cnt { unsafe { *qb.add(bi * q_dim + r) = tmp[bi]; } }
+                            } else if gr < q_dim + kv_dim {
+                                let r = gr - q_dim;
+                                for bi in 0..b_cnt { unsafe { *kb.add(bi * kv_dim + r) = tmp[bi]; } }
+                            } else {
+                                let r = gr - q_dim - kv_dim;
+                                for bi in 0..b_cnt { unsafe { *vb.add(bi * kv_dim + r) = tmp[bi]; } }
+                            }
+                        }
+                    } else if b_cnt == 1 {
                         // Wave 7A: 2-row paired B=1 VNNI over Q, K, and V!
                         let mut gr = r0;
                         while gr < r1 {
@@ -4108,6 +4513,10 @@ impl LlmModel {
             let v_type = self.kv.v_type;
             let k_row_b = k_type.row_bytes(kv_heads, hd);
             let v_row_b = v_type.row_bytes(kv_heads, hd);
+            // K-Norm + RoPE(K) + CPU FP16 KV Cache Update (zero PCIe/WDDM roundtrips!)
+            let freq_base_l = layer_rope_base(&self.cfg, l);
+            let rf_cpu = self.rope_factors_cpu.as_deref();
+            let win_l = if meta.is_sliding_window { self.cfg.sliding_window } else { 0 };
             let k_cache = self.kv.k_cpu_layers[l].as_mut().unwrap();
             let v_cache = self.kv.v_cpu_layers[l].as_mut().unwrap();
             for bi in 0..b_cnt {
@@ -4122,9 +4531,10 @@ impl LlmModel {
                         }
                     }
                 }
+                let freq_scale_l = layer_rope_freq_scale(&self.cfg, l);
                 for h in 0..kv_heads {
                     let sl = &mut self.cpu_k[(bi * kv_heads + h) * hd..(bi * kv_heads + h + 1) * hd];
-                    cpu_apply_rope_head(sl, pos, &self.cfg);
+                    cpu_apply_rope_head_ex(sl, pos, &self.cfg, freq_base_l, freq_scale_l, rf_cpu);
                 }
                 if k_type == KvQuant::F16 && v_type == KvQuant::F16 {
                     let dst_off = pos * kv_dim;
@@ -4168,6 +4578,8 @@ impl LlmModel {
                         let qh = idx % n_heads;
                         let kh = qh / kv_group;
                         let cur_pos = start_pos + bi;
+                        let t_start = if win_l > 0 && cur_pos + 1 > win_l { cur_pos + 1 - win_l } else { 0 };
+                        let n_ctx = cur_pos + 1 - t_start;
                         let head_off = (bi * n_heads + qh) * hd;
                         let q_sl = unsafe { std::slice::from_raw_parts_mut((q_ptr as *mut f32).add(head_off), hd) };
                         if let Some(qn) = q_norm_ref {
@@ -4177,34 +4589,36 @@ impl LlmModel {
                                 q_sl[i] = q_sl[i] * sc * qn[i];
                             }
                         }
-                        cpu_apply_rope_head(q_sl, cur_pos, cfg_ref);
+                        let freq_scale_l = layer_rope_freq_scale(cfg_ref, l);
+                        cpu_apply_rope_head_ex(q_sl, cur_pos, cfg_ref, freq_base_l, freq_scale_l, rf_cpu);
                         let out_sl = unsafe { std::slice::from_raw_parts_mut((a_ptr as *mut f32).add(head_off), hd) };
-                        let sc_buf = if cur_pos + 1 <= stack_scores.len() {
-                            &mut stack_scores[..cur_pos + 1]
+                        let sc_buf = if n_ctx <= stack_scores.len() {
+                            &mut stack_scores[..n_ctx]
                         } else {
-                            if heap_scores.len() < cur_pos + 1 {
-                                heap_scores.resize(cur_pos + 1, 0.0);
+                            if heap_scores.len() < n_ctx {
+                                heap_scores.resize(n_ctx, 0.0);
                             }
-                            &mut heap_scores[..cur_pos + 1]
+                            &mut heap_scores[..n_ctx]
                         };
                         if k_type == KvQuant::F16 && v_type == KvQuant::F16 {
-                            cpu_gqa_attention_head_slice(q_sl, kc_slice, vc_slice, kv_heads, kh, hd, 0, cur_pos, scale, out_sl, sc_buf);
+                            cpu_gqa_attention_head_slice_ex(q_sl, kc_slice, vc_slice, kv_heads, kh, hd, t_start, cur_pos, scale, softcap, out_sl, sc_buf);
                         } else {
-                            cpu_gqa_attention_head_kvq_slice(q_sl, kc_bytes, vc_bytes, k_type, v_type, kv_heads, kh, hd, 0, cur_pos, scale, out_sl, sc_buf);
+                            cpu_gqa_attention_head_kvq_slice(q_sl, kc_bytes, vc_bytes, k_type, v_type, kv_heads, kh, hd, t_start, cur_pos, scale, softcap, out_sl, sc_buf);
                         }
                     }
                 });
             }
 
-            // Quantize attn_out -> cpu_q8_mid, then BARRIER 3: Attn_O + Residual Add straight into cpu_x_host!
+            // Quantize attn_out -> cpu_q8_mid, then BARRIER 3: Attn_O (+ optional post_attention_norm) + Residual Add!
             for bi in 0..b_cnt {
                 quantize_f32_to_cpu_q8(&self.cpu_attn_out[bi * q_dim..(bi + 1) * q_dim], &mut self.cpu_q8_mid[bi]);
             }
             {
+                let has_apn = meta.attn_post_norm.is_some();
                 let o_ty = meta.attn_o.ggml_type;
                 let o_rb = o_ty.row_bytes(q_dim);
                 let o_bias = meta.attn_o_bias.as_deref();
-                let x_ptr = self.cpu_x_host.as_mut_ptr() as usize;
+                let dst_ptr = if has_apn { self.cpu_down.as_mut_ptr() as usize } else { self.cpu_x_host.as_mut_ptr() as usize };
                 let a_ref = &self.cpu_attn_out;
                 let q8_ref = &self.cpu_q8_mid;
                 self.cpu_pool.parallel_for(|tid, nt| {
@@ -4223,7 +4637,7 @@ impl LlmModel {
                     let afs = &af[..b_cnt];
                     let aqs = &aq[..b_cnt];
                     let mut tmp = [0.0f32; 16];
-                    let xb_base = x_ptr as *mut f32;
+                    let xb_base = dst_ptr as *mut f32;
                     if b_cnt == 1 {
                         let mut r = r0;
                         while r + 2 <= r1 {
@@ -4234,25 +4648,53 @@ impl LlmModel {
                                 afs[0], aqs[0],
                             );
                             unsafe {
-                                *xb_base.add(r) += v0 + o_bias.map_or(0.0, |b| b[r]);
-                                *xb_base.add(r + 1) += v1 + o_bias.map_or(0.0, |b| b[r + 1]);
+                                if has_apn {
+                                    *xb_base.add(r) = v0 + o_bias.map_or(0.0, |b| b[r]);
+                                    *xb_base.add(r + 1) = v1 + o_bias.map_or(0.0, |b| b[r + 1]);
+                                } else {
+                                    *xb_base.add(r) += v0 + o_bias.map_or(0.0, |b| b[r]);
+                                    *xb_base.add(r + 1) += v1 + o_bias.map_or(0.0, |b| b[r + 1]);
+                                }
                             }
                             r += 2;
                         }
                         if r < r1 {
                             vec_dot_quant_multi_dispatched(has_vnni, o_ty, &o_w[r * o_rb..(r + 1) * o_rb], afs, aqs, &mut tmp[..1]);
-                            unsafe { *xb_base.add(r) += tmp[0] + o_bias.map_or(0.0, |b| b[r]); }
+                            unsafe {
+                                if has_apn {
+                                    *xb_base.add(r) = tmp[0] + o_bias.map_or(0.0, |b| b[r]);
+                                } else {
+                                    *xb_base.add(r) += tmp[0] + o_bias.map_or(0.0, |b| b[r]);
+                                }
+                            }
                         }
                     } else {
                         for r in r0..r1 {
                             vec_dot_quant_multi_dispatched(has_vnni, o_ty, &o_w[r * o_rb..(r + 1) * o_rb], afs, aqs, &mut tmp[..b_cnt]);
                             let bv = o_bias.map_or(0.0, |b| b[r]);
                             for bi in 0..b_cnt {
-                                unsafe { *xb_base.add(bi * dim + r) += tmp[bi] + bv; }
+                                unsafe {
+                                    if has_apn {
+                                        *xb_base.add(bi * dim + r) = tmp[bi] + bv;
+                                    } else {
+                                        *xb_base.add(bi * dim + r) += tmp[bi] + bv;
+                                    }
+                                }
                             }
                         }
                     }
                 });
+                if let Some(ref pn) = meta.attn_post_norm {
+                    for bi in 0..b_cnt {
+                        let d_row = &self.cpu_down[bi * dim..(bi + 1) * dim];
+                        let ss: f32 = d_row.iter().map(|&v| v * v).sum();
+                        let sc = 1.0 / (ss / dim as f32 + eps).sqrt();
+                        let x_row = &mut self.cpu_x_host[bi * dim..(bi + 1) * dim];
+                        for i in 0..dim {
+                            x_row[i] += d_row[i] * sc * pn[i];
+                        }
+                    }
+                }
             }
             } // end !skip_attn
 
@@ -4273,8 +4715,9 @@ impl LlmModel {
                 quantize_f32_to_cpu_q8(xb_row, &mut self.cpu_q8_x[bi]);
             }
 
-            // BARRIER 4: Fused FFN Gate + Up + SwiGLU (zero intermediate cpu_up memory traffic!)
+            // BARRIER 4: Fused FFN Gate + Up + SwiGLU/GeGLU (handles separate gate/up AND Phi-3 fused [gate|up]!)
             {
+                let is_fused_ffn = meta.is_fused_ffn_up;
                 let g_ty = meta.ffn_gate.ggml_type;
                 let u_ty = meta.ffn_up.ggml_type;
                 let g_rb = g_ty.row_bytes(dim);
@@ -4300,7 +4743,17 @@ impl LlmModel {
                     let mut g_tmp = [0.0f32; 16];
                     let mut u_tmp = [0.0f32; 16];
                     let gb = gate_ptr as *mut f32;
-                    if b_cnt == 1 && g_ty == u_ty {
+                    if is_fused_ffn {
+                        for r in r0..r1 {
+                            vec_dot_quant_multi_dispatched(has_vnni, u_ty, &u_w[r * u_rb..(r + 1) * u_rb], xfs, xqs, &mut g_tmp[..b_cnt]);
+                            vec_dot_quant_multi_dispatched(has_vnni, u_ty, &u_w[(ffn_dim + r) * u_rb..(ffn_dim + r + 1) * u_rb], xfs, xqs, &mut u_tmp[..b_cnt]);
+                            for bi in 0..b_cnt {
+                                let gv = g_tmp[bi];
+                                let act = (gv / (1.0 + (-gv).exp())) * u_tmp[bi];
+                                unsafe { *gb.add(bi * ffn_dim + r) = act; }
+                            }
+                        }
+                    } else if b_cnt == 1 && g_ty == u_ty {
                         for r in r0..r1 {
                             let (gv, uv) = vec_dot_quant_2row_b1_dispatched(
                                 has_vnni, g_ty,
@@ -4308,7 +4761,7 @@ impl LlmModel {
                                 &u_w[r * u_rb..(r + 1) * u_rb],
                                 xfs[0], xqs[0],
                             );
-                            let act = (gv / (1.0 + (-gv).exp())) * uv;
+                            let act = if is_geglu { cpu_gelu_tanh(gv) * uv } else { (gv / (1.0 + (-gv).exp())) * uv };
                             unsafe { *gb.add(r) = act; }
                         }
                     } else {
@@ -4317,7 +4770,7 @@ impl LlmModel {
                             vec_dot_quant_multi_dispatched(has_vnni, u_ty, &u_w[r * u_rb..(r + 1) * u_rb], xfs, xqs, &mut u_tmp[..b_cnt]);
                             for bi in 0..b_cnt {
                                 let gv = g_tmp[bi];
-                                let act = (gv / (1.0 + (-gv).exp())) * u_tmp[bi];
+                                let act = if is_geglu { cpu_gelu_tanh(gv) * u_tmp[bi] } else { (gv / (1.0 + (-gv).exp())) * u_tmp[bi] };
                                 unsafe { *gb.add(bi * ffn_dim + r) = act; }
                             }
                         }
@@ -4332,14 +4785,15 @@ impl LlmModel {
                 let _ = self.kernels.p0_keepalive(&self.cuda, self.scratch.moe_tmp.ptr, 600_000, 20, self.cuda.compute_stream);
             }
 
-            // Quantize SwiGLU activation -> cpu_q8_mid, then BARRIER 5: FFN Down + Residual Add!
+            // Quantize SwiGLU/GeGLU activation -> cpu_q8_mid, then BARRIER 5: FFN Down (+ optional post_ffw_norm) + Residual Add!
             for bi in 0..b_cnt {
                 quantize_f32_to_cpu_q8(&self.cpu_gate[bi * ffn_dim..(bi + 1) * ffn_dim], &mut self.cpu_q8_mid[bi]);
             }
             {
+                let has_fpn = meta.ffn_post_norm.is_some();
                 let d_ty = meta.ffn_down.ggml_type;
                 let d_rb = d_ty.row_bytes(ffn_dim);
-                let x_ptr = self.cpu_x_host.as_mut_ptr() as usize;
+                let dst_ptr = if has_fpn { self.cpu_down.as_mut_ptr() as usize } else { self.cpu_x_host.as_mut_ptr() as usize };
                 let g_ref = &self.cpu_gate;
                 let q8_ref = &self.cpu_q8_mid;
                 self.cpu_pool.parallel_for(|tid, nt| {
@@ -4358,7 +4812,7 @@ impl LlmModel {
                     let gfs = &gf[..b_cnt];
                     let gqs = &gq[..b_cnt];
                     let mut tmp = [0.0f32; 16];
-                    let xb_base = x_ptr as *mut f32;
+                    let xb_base = dst_ptr as *mut f32;
                     if b_cnt == 1 {
                         let mut r = r0;
                         while r + 2 <= r1 {
@@ -4369,24 +4823,44 @@ impl LlmModel {
                                 gfs[0], gqs[0],
                             );
                             unsafe {
-                                *xb_base.add(r) += v0;
-                                *xb_base.add(r + 1) += v1;
+                                if has_fpn {
+                                    *xb_base.add(r) = v0;
+                                    *xb_base.add(r + 1) = v1;
+                                } else {
+                                    *xb_base.add(r) += v0;
+                                    *xb_base.add(r + 1) += v1;
+                                }
                             }
                             r += 2;
                         }
                         if r < r1 {
                             vec_dot_quant_multi_dispatched(has_vnni, d_ty, &d_w[r * d_rb..(r + 1) * d_rb], gfs, gqs, &mut tmp[..1]);
-                            unsafe { *xb_base.add(r) += tmp[0]; }
+                            unsafe {
+                                if has_fpn { *xb_base.add(r) = tmp[0]; } else { *xb_base.add(r) += tmp[0]; }
+                            }
                         }
                     } else {
                         for r in r0..r1 {
                             vec_dot_quant_multi_dispatched(has_vnni, d_ty, &d_w[r * d_rb..(r + 1) * d_rb], gfs, gqs, &mut tmp[..b_cnt]);
                             for bi in 0..b_cnt {
-                                unsafe { *xb_base.add(bi * dim + r) += tmp[bi]; }
+                                unsafe {
+                                    if has_fpn { *xb_base.add(bi * dim + r) = tmp[bi]; } else { *xb_base.add(bi * dim + r) += tmp[bi]; }
+                                }
                             }
                         }
                     }
                 });
+                if let Some(ref pn) = meta.ffn_post_norm {
+                    for bi in 0..b_cnt {
+                        let d_row = &self.cpu_down[bi * dim..(bi + 1) * dim];
+                        let ss: f32 = d_row.iter().map(|&v| v * v).sum();
+                        let sc = 1.0 / (ss / dim as f32 + eps).sqrt();
+                        let x_row = &mut self.cpu_x_host[bi * dim..(bi + 1) * dim];
+                        for i in 0..dim {
+                            x_row[i] += d_row[i] * sc * pn[i];
+                        }
+                    }
+                }
             }
 
             if is_decode {

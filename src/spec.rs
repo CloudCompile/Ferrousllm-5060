@@ -200,6 +200,9 @@ pub fn generate_incremental_abortable(
     let greedy_fast = sampler.cfg.is_greedy_fast();
     let mut first_tok: u32 = 0;
 
+    // Include prompt tokens in history BEFORE sampling first_tok so repeat_penalty sees prompt tokens consistently!
+    history.extend_from_slice(prompt_tokens);
+
     let mut idx = 0;
     while idx < prompt_tokens.len() {
         let end = (idx + max_b).min(prompt_tokens.len());
@@ -250,7 +253,6 @@ pub fn generate_incremental_abortable(
     stats.prompt_time_s = prompt_dt;
     stats.ttft_ms = prompt_dt * 1000.0;
 
-    history.extend_from_slice(prompt_tokens);
     let mut generated: Vec<u32> = Vec::with_capacity(max_new_tokens);
 
     if max_new_tokens == 0 {

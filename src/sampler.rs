@@ -120,7 +120,11 @@ impl Sampler {
                 }
             } else {
                 let pen = self.cfg.repeat_penalty;
-                for &tok in window {
+                // Once per unique token in the window — llama.cpp / HF behavior, not once per occurrence.
+                let mut seen: Vec<u32> = window.to_vec();
+                seen.sort_unstable();
+                seen.dedup();
+                for &tok in &seen {
                     let idx = tok as usize;
                     if idx < logits.len() {
                         if logits[idx] > 0.0 {
