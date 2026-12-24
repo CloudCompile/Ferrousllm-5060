@@ -2691,7 +2691,7 @@ fn test_kv_cache_quants_gpu_and_cpu() {
                 let kh = qh / kv_group;
                 let off = (b * n_q + qh) * hd;
                 cpu_gqa_attention_head_kvq_slice(
-                    &q[off..off + hd], &kc_cpu, &vc_cpu, kt, vt, n_kv, kh, hd, 0, b, scale, &mut cpu_head, &mut sc_buf[..=b],
+                    &q[off..off + hd], &kc_cpu, &vc_cpu, kt, vt, n_kv, kh, hd, 0, b, scale, 0.0, &mut cpu_head, &mut sc_buf[..=b],
                 );
                 for d in 0..hd {
                     max_ref_err = max_ref_err.max((gpu_out[off + d] - ref_out[off + d]).abs());
@@ -3526,7 +3526,7 @@ fn test_gemma2_gemma3_and_phi4_cuda_primitives() {
         let softcap = 50.0f32;
         kernels.gqa_attention_f16_softcap(
             &cuda, d_q.ptr, d_kc.ptr, d_vc.ptr, 0, 0, d_out.ptr, 0,
-            h as i32, hkv as i32, hd as i32, (seq - 1) as i32, 0, 0, scale, softcap, 1, stream,
+            h as i32, hkv as i32, hd as i32, (seq - 1) as i32, 0, 0, scale, softcap, 1, 0, 0, stream,
         ).unwrap();
         cuda.sync_stream(stream).unwrap();
         let mut got = vec![0.0f32; h * hd];
@@ -3585,7 +3585,7 @@ fn test_gemma2_gemma3_and_phi4_cuda_primitives() {
         kernels.qk_norm_rope_kv_update_f16_ex(
             &cuda, d_qr.ptr, d_kr.ptr, d_vr.ptr, 0, 0, d_fac.ptr, d_kc.ptr, d_vc.ptr,
             2, 1, hd as i32, rdim as i32, 1e-5, pos, 0, 32, 1,
-            10000.0, 1.0, 0.0, attn_fac, 32.0, 1.0, 4096, 0, stream,
+            10000.0, 1.0, 0.0, attn_fac, 32.0, 1.0, 4096, 0, 0, 0, stream,
         ).unwrap();
         cuda.sync_stream(stream).unwrap();
 
@@ -3662,7 +3662,7 @@ fn test_gemma2_gemma3_and_phi4_cuda_primitives() {
         kernels.qk_norm_rope_kv_update_f16_ex(
             &cuda, d_q.ptr, d_k.ptr, d_v.ptr, 0, 0, 0, d_kc.ptr, d_vc.ptr,
             1, 1, hd as i32, hd as i32, 1e-6, pos as i32, 0, 64, 1,
-            freq_base, freq_scale, 0.0, 1.0, 32.0, 1.0, 4096, 0, stream,
+            freq_base, freq_scale, 0.0, 1.0, 32.0, 1.0, 4096, 0, 0, 0, stream,
         ).unwrap();
         cuda.sync_stream(stream).unwrap();
         let mut gpu_q = vec![0.0f32; hd];
@@ -4018,7 +4018,7 @@ fn test_corrupted_truncated_unsupported_and_mmproj_gguf_rejection() {
 
     // 9. CUDA launch bounds guards (reject shared-memory/register overflows & zero-grid launches cleanly!)
     assert!(kernels.quantize_q8_1(&cuda, 0, 0, 16, 1, cuda.compute_stream).is_err());
-    assert!(kernels.gqa_attention_f16(&cuda, 0, 0, 0, 0, 0, 0, 0, 1, 1, 320, 0, 0, 0, 1.0, 1, cuda.compute_stream).is_err());
+    assert!(kernels.gqa_attention_f16(&cuda, 0, 0, 0, 0, 0, 0, 0, 1, 1, 320, 0, 0, 0, 1.0, 1, 0, 0, cuda.compute_stream).is_err());
     assert!(kernels.mla_attention_f16(&cuda, 0, 0, 0, 0, 1, 1, 700, 128, 700, 128, 0, 1, 1.0, false, cuda.compute_stream).is_err());
 
     // 10. RamExpertCache::try_alloc_slot_lfu returns None when all slots are protected (never clobbers slot 0!)
@@ -4175,7 +4175,7 @@ fn test_qk_norm_rope_kv_update_zero_q_heads_mtp_catchup() {
             &cuda, 0, d_k.ptr, d_v.ptr, 0, d_kn.ptr, d_kc.ptr, d_vc.ptr,
             -1, n_kv as i32, hd as i32, rdim as i32, eps,
             start_pos as i32, 0, max_seq as i32, b as i32,
-            freq_base, 1.0, 0.0, 1.0, 32.0, 1.0, 0, 0, stream,
+            freq_base, 1.0, 0.0, 1.0, 32.0, 1.0, 0, 0, 0, 0, stream,
         ).is_err(),
         "Negative n_q_heads must be rejected"
     );
@@ -4184,7 +4184,7 @@ fn test_qk_norm_rope_kv_update_zero_q_heads_mtp_catchup() {
         &cuda, 0, d_k.ptr, d_v.ptr, 0, d_kn.ptr, d_kc.ptr, d_vc.ptr,
         0, n_kv as i32, hd as i32, rdim as i32, eps,
         start_pos as i32, 0, max_seq as i32, b as i32,
-        freq_base, 1.0, 0.0, 1.0, 32.0, 1.0, 0, 0, stream,
+        freq_base, 1.0, 0.0, 1.0, 32.0, 1.0, 0, 0, 0, 0, stream,
     ).expect("n_q_heads == 0 MTP KV-only catchup must succeed");
     cuda.sync_stream(stream).unwrap();
 

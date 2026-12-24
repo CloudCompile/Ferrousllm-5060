@@ -1008,6 +1008,7 @@ impl Tokenizer {
         let sys_opt = system.filter(|s| !s.is_empty());
         match self.arch.as_str() {
             "nemochonk" => {
+                let sys = sys_opt.unwrap_or("");
                 let effort = if think.unwrap_or(false) { "high" } else { "low" };
                 format!(
                     "[SYSTEM_PROMPT]{sys}[/SYSTEM_PROMPT][MODEL_SETTINGS]{{\"reasoning_effort\": \"{effort}\"}}[/MODEL_SETTINGS][INST]{user_prompt}[/INST]"
