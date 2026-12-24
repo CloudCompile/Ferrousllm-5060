@@ -393,7 +393,7 @@ pub fn generate_incremental_abortable(
 
             let mut batch_in = Vec::with_capacity(m + 1);
             batch_in.push(cur_tok);
-            batch_in.extend_from_slice(&proposed);
+            batch_in.extend_from_slice(&proposed[..m]);
 
             let (_, n_rows) = target.forward_tokens(&batch_in, true, greedy_fast, &mut stats)?;
             debug_assert_eq!(n_rows, m + 1);

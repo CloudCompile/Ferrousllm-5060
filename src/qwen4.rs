@@ -1701,10 +1701,11 @@ impl Qwen4Model {
         // On B > 1 speculative verify steps, cold misses already saturate QD=30 NVMe; default to 0 wasted
         // shadow prefetches unless explicitly requested via FERROUS_QWEN4_PFK!
         let pf_k_flag = crate::techniques::PREROUTE_LOOKAHEAD.load(std::sync::atomic::Ordering::Relaxed);
+        let pf_flag = (pf_k_flag != crate::techniques::PRE_ROUTE_UNSET).then(|| pf_k_flag.min(6));
+        // The env var is the older knob and still wins; --enable preroute:N is the documented one.
         let pf_k = match pf_k_env {
             Some(v) => v.min(6),
-            None if pf_k_flag > 0 => pf_k_flag.min(6),
-            None => if b_cnt > 1 { 0 } else { 2 },
+            None => pf_flag.unwrap_or(if b_cnt > 1 { 0 } else { 2 }),
         };
         if pf_k == 0 {
             return Ok(());
@@ -4213,6 +4214,8 @@ impl Qwen4Model {
         let t_dec = Instant::now();
         let mut first5_done = false;
         let mut first5_elapsed = 0.0f64;
+        let adapt_enabled = crate::techniques::ADAPTIVE_SPEC.load(std::sync::atomic::Ordering::Relaxed);
+        let mut adapt: Option<crate::spec_adapt::AdaptiveDepth> = None;
 
         while generated.len() < max_new_tokens && self.kv_pos + 1 < self.max_seq {
             let remaining = max_new_tokens - generated.len();
@@ -4328,6 +4331,12 @@ impl Qwen4Model {
                     break;
                 }
             } else {
+                if adapt_enabled && !drafted.is_empty() {
+                    let a = adapt.get_or_insert_with(|| {
+                        crate::spec_adapt::AdaptiveDepth::new(drafted.len(), drafted.len())
+                    });
+                    drafted.truncate(a.depth());
+                }
                 let pos0 = self.kv_pos;
                 let mut verify_in = Vec::with_capacity(1 + drafted.len());
                 verify_in.push(cur_tok);
@@ -4373,6 +4382,10 @@ impl Qwen4Model {
                         break;
                     }
                 }
+                if let Some(ref mut a) = adapt {
+                    a.observe(accepted, drafted.len());
+                }
+
                 if !hit_stop && accepted == drafted.len() && generated.len() < max_new_tokens {
                     let bonus = if greedy_fast {
                         self.argmax_row(drafted.len())

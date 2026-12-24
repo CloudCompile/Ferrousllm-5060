@@ -12,8 +12,10 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 /// Set by `--enable adaptive-spec`; read by the speculative controller in `spec`.
 pub static ADAPTIVE_SPEC: AtomicBool = AtomicBool::new(false);
 /// Set by `--enable preroute:N`; read by the shadow-router prefetch in `qwen4`.
-/// Zero means "not requested" so the built-in decode/verify defaults still apply.
-pub static PREROUTE_LOOKAHEAD: AtomicUsize = AtomicUsize::new(0);
+/// `UNSET` means the flag was not given, so the built-in decode/verify defaults apply;
+/// any other value — including 0, which disables prefetch — is taken literally.
+pub const PRE_ROUTE_UNSET: usize = usize::MAX;
+pub static PREROUTE_LOOKAHEAD: AtomicUsize = AtomicUsize::new(PRE_ROUTE_UNSET);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Technique {
@@ -185,7 +187,10 @@ impl Techniques {
     /// the first token — the controllers poll them, they are not read per token.
     pub fn apply(&self) {
         ADAPTIVE_SPEC.store(self.adaptive_spec, Ordering::Relaxed);
-        PREROUTE_LOOKAHEAD.store(self.preroute_lookahead.unwrap_or(0), Ordering::Relaxed);
+        PREROUTE_LOOKAHEAD.store(
+            self.preroute_lookahead.unwrap_or(PRE_ROUTE_UNSET),
+            Ordering::Relaxed,
+        );
     }
 
     /// Log what was asked for and what actually happens today.
@@ -230,8 +235,18 @@ mod tests {
         let off = Techniques::parse(&["kv2".to_string()]).unwrap();
         off.apply();
         assert!(!ADAPTIVE_SPEC.load(Ordering::Relaxed));
-        assert_eq!(PREROUTE_LOOKAHEAD.load(Ordering::Relaxed), 0);
+        assert_eq!(PREROUTE_LOOKAHEAD.load(Ordering::Relaxed), PRE_ROUTE_UNSET);
         assert!(Technique::Kv2.stub_reason().is_some());
+    }
+
+    #[test]
+    fn preroute_zero_is_distinct_from_unset() {
+        let t = Techniques::parse(&["preroute:0".to_string()]).unwrap();
+        t.apply();
+        assert_eq!(PREROUTE_LOOKAHEAD.load(Ordering::Relaxed), 0);
+        let off = Techniques::parse(&[String::new()]).unwrap();
+        off.apply();
+        assert_eq!(PREROUTE_LOOKAHEAD.load(Ordering::Relaxed), PRE_ROUTE_UNSET);
     }
 
     #[test]

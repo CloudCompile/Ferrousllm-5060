@@ -133,9 +133,11 @@ pursued; documented so it does not get re-litigated.
   adaptive controllers give most of the win with no retraining.
 - **Cost**: Rust only, in `spec.rs`. Track per-slot acceptance, modulate `spec_k` on a slow
   moving average.
-- **Switch**: `--enable adaptive-spec` (needs `--spec mtp`). Implemented in
-  `src/spec_adapt.rs`: an EMA of accepted/shortened drafts with a 4-step cooldown, and it can
-  only shorten the verify batch — never exceed `--spec-k`.
+- **Switch**: `--enable adaptive-spec`, any speculative mode (`--spec mtp`, `--spec ngram`,
+  or `--spec draft` on the generic path). Implemented in `src/spec_adapt.rs`: an EMA of
+  accepted/drafted with a 4-step cooldown, and it can only shorten the verify batch — never
+  exceed `--spec-k`. Wired into both the generic loop in `spec.rs` and Qwen4's own
+  `generate_incremental_mm`.
 
 ### 4.2 N-gram prompt lookup — **have it**
 `--spec ngram` already runs. For agentic editing (long shared prefixes) it is the cheapest
