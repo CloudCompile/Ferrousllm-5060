@@ -496,12 +496,19 @@ impl MuseGlimmerModel {
         mut on_token: impl FnMut(u32, &Tokenizer),
     ) -> Result<(Vec<u32>, RunStats), String> {
         let mut stats = RunStats::default();
+        let t_prefill = Instant::now();
         for &t in prompt {
             self.forward_token(t, &mut stats)?;
         }
+        self.cuda.sync_stream(self.cuda.compute_stream)?;
+        stats.prompt_tokens = prompt.len();
+        stats.prompt_time_s = dur_s(t_prefill.elapsed());
+
         let mut out = Vec::with_capacity(max_new);
         let mut hist: Vec<u32> = prompt.to_vec();
+        let t_decode = Instant::now();
         for _ in 0..max_new {
+            let t_step = Instant::now();
             let tok = {
                 let lg = self.logits_row_mut();
                 sampler.sample(lg, &hist)
@@ -509,11 +516,18 @@ impl MuseGlimmerModel {
             out.push(tok);
             hist.push(tok);
             on_token(tok, &self.tokenizer);
+            stats.decode_tokens += 1;
+            if stats.first5_tokens == 0 && stats.decode_tokens == 5 {
+                stats.first5_tokens = 5;
+            }
             if self.tokenizer.is_stop(tok) {
                 break;
             }
             self.forward_token(tok, &mut stats)?;
+            self.cuda.sync_stream(self.cuda.compute_stream)?;
+            let _ = t_step.elapsed();
         }
+        stats.decode_time_s = dur_s(t_decode.elapsed());
         let _ = self.cpu_x.len();
         Ok((out, stats))
     }
