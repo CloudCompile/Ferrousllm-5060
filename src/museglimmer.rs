@@ -188,6 +188,7 @@ pub struct MuseGlimmerModel {
     gate: GpuBuf,
     attn_out: GpuBuf,
     attn_out_q8: GpuBuf,
+    tmp: GpuBuf,
     ffn_gate: GpuBuf,
     ffn_up: GpuBuf,
     ffn_q8: GpuBuf,
@@ -260,6 +261,7 @@ impl MuseGlimmerModel {
         let gate = GpuBuf::alloc(&cuda, q_dim * 4)?;
         let attn_out = GpuBuf::alloc(&cuda, q_dim * 4)?;
         let attn_out_q8 = GpuBuf::alloc(&cuda, q8(q_dim))?;
+        let tmp = GpuBuf::alloc(&cuda, dim * 4)?;
         let ffn_gate = GpuBuf::alloc(&cuda, cfg.ffn_dim * 4)?;
         let ffn_up = GpuBuf::alloc(&cuda, cfg.ffn_dim * 4)?;
         let ffn_q8 = GpuBuf::alloc(&cuda, q8(cfg.ffn_dim))?;
@@ -296,6 +298,7 @@ impl MuseGlimmerModel {
             gate,
             attn_out,
             attn_out_q8,
+            tmp,
             ffn_gate,
             ffn_up,
             ffn_q8,
@@ -417,10 +420,10 @@ impl MuseGlimmerModel {
 
             // o_proj writes straight into x (add), then post-norm + residual.
             // x currently holds the layer input, so keep a copy for the residual add.
-            self.mm(&l.wo, self.attn_out.ptr, self.attn_out_q8.ptr, self.q.ptr)?;
+            self.mm(&l.wo, self.attn_out.ptr, self.attn_out_q8.ptr, self.tmp.ptr)?;
             self.dbg_sync(stream, "wo")?;
-            self.kernels.rms_norm(&self.cuda, self.q.ptr, l.attn_post_norm.ptr, self.q.ptr, dim as i32, self.cfg.post_norm_eps, 1, stream)?;
-            self.kernels.vec_add(&self.cuda, self.x.ptr, self.q.ptr, dim as i32, stream)?;
+            self.kernels.rms_norm(&self.cuda, self.tmp.ptr, l.attn_post_norm.ptr, self.tmp.ptr, dim as i32, self.cfg.post_norm_eps, 1, stream)?;
+            self.kernels.vec_add(&self.cuda, self.x.ptr, self.tmp.ptr, dim as i32, stream)?;
 
             // FFN
             self.kernels.rms_norm_and_q8_1(
@@ -435,10 +438,10 @@ impl MuseGlimmerModel {
                 &self.cuda, self.ffn_gate.ptr, self.ffn_up.ptr, self.ffn_q8.ptr,
                 self.cfg.ffn_dim as i32, 1, stream,
             )?;
-            self.mm(&l.ffn_down, self.ffn_gate.ptr, self.ffn_q8.ptr, self.q.ptr)?;
+            self.mm(&l.ffn_down, self.ffn_gate.ptr, self.ffn_q8.ptr, self.tmp.ptr)?;
             self.dbg_sync(stream, "ffn_down")?;
-            self.kernels.rms_norm(&self.cuda, self.q.ptr, l.ffn_post_norm.ptr, self.q.ptr, dim as i32, self.cfg.post_norm_eps, 1, stream)?;
-            self.kernels.vec_add(&self.cuda, self.x.ptr, self.q.ptr, dim as i32, stream)?;
+            self.kernels.rms_norm(&self.cuda, self.tmp.ptr, l.ffn_post_norm.ptr, self.tmp.ptr, dim as i32, self.cfg.post_norm_eps, 1, stream)?;
+            self.kernels.vec_add(&self.cuda, self.x.ptr, self.tmp.ptr, dim as i32, stream)?;
 
             let _ = kv_dim;
         }
