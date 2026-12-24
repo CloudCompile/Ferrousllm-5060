@@ -54,7 +54,7 @@ def family_of(name: str) -> str:
         return "shared_expert"
     if "gate_inp" in n or "exp_probs_b" in n:
         return "router"
-    if "per_layer_token_embd" in n or n.startswith("ple.") or "engram" in n:
+    if "per_layer_token_embd" in n or n.startswith("ple_") or n.startswith("ple.") or "engram" in n:
         return "engram"
     if "token_embd" in n or n.startswith("output."):
         return "embed_head"
@@ -78,7 +78,7 @@ DEFAULT = {
     "ffn_dense": "Q6_K",
     "norm": "F32",
     "embed_head": "Q6_K",
-    "engram": "IQ4_NL",
+    "engram": "Q8_0",  # TensorFold keeps the PLE table host-backed at int8; it is 35% of the model
     "experts_gate_up": "IQ3_XXS",
     "experts_down": "IQ3_XXS",
     "other": "Q6_K",
@@ -174,38 +174,56 @@ def self_test():
     tensors = [
         ("token_embd.weight", (H, V), 0),
         ("output.weight", (H, V), 0),
-        ("per_layer_token_embd.weight", (128, 16, V), 0),
+        ("per_layer_token_embd.weight", (128, 160003584), 0),
     ]
+    # Names and shapes below are taken verbatim from llama.cpp's convert.log for
+    # Qwen/Qwen4-35B-A3B (ggml-org/Qwen4-35B-A3B), so this fixture tracks the real file.
     want = {
         "token_embd": "embed_head",
         "output": "embed_head",
         "per_layer_token_embd": "engram",
-        "attn_norm.weight": "norm",
-        "attn_q_norm.weight": "norm",
-        "attn_q.weight": "attn",
-        "attn_k.weight": "attn",
-        "attn_v.weight": "attn",
-        "attn_o.weight": "attn",
-        "ssm_conv1d.weight": "recurrent",
-        "ssm_norm.weight": "norm",
-        "ffn_gate_inp.weight": "router",
-        "ffn_gate_shexp.weight": "shared_expert",
-        "ffn_up_shexp.weight": "shared_expert",
-        "ffn_down_shexp.weight": "shared_expert",
-        "ffn_gate_exps.weight": "experts_gate_up",
-        "ffn_up_exps.weight": "experts_gate_up",
-        "ffn_down_exps.weight": "experts_down",
+        "ple_key": "engram",
+        "ple_value": "engram",
+        "ple_norm_query": "engram",
+        "ple_norm_conv": "engram",
+        "hc_attn_norm": "norm",
+        "hc_ffn_norm": "norm",
+        "q_norm": "norm",
+        "k_norm": "norm",
+        "ssm_norm": "norm",
+        "hc_attn_up": "attn",
+        "hc_attn_down_inject": "attn",
+        "attn_qkv_gate": "attn",
+        "attn_qkv": "attn",
+        "attn_output": "attn",
+        "attn_q": "attn",
+        "attn_k": "attn",
+        "attn_v": "attn",
+        "ssm_out": "recurrent",
+        "ssm_beta_alpha": "recurrent",
+        "ffn_gate_inp": "router",
+        "ffn_gate_inp_shexp": "shared_expert",
+        "ffn_gate_shexp": "shared_expert",
+        "ffn_up_shexp": "shared_expert",
+        "ffn_down_shexp": "shared_expert",
+        "hc_ffn_up": "ffn_dense",
+        "hc_ffn_down_inject": "ffn_dense",
+        "ffn_gate_exps": "experts_gate_up",
+        "ffn_up_exps": "experts_gate_up",
+        "ffn_down_exps": "experts_down",
     }
     shapes = {
-        "attn_norm": (H,), "attn_q_norm": (128,), "ssm_norm": (H,),
+        "hc_attn_norm": (4 * H,), "hc_ffn_norm": (4 * H,), "q_norm": (128,),
+        "k_norm": (128,), "ssm_norm": (H,),
+        "hc_attn_up": (256, 8192), "hc_attn_down_inject": (256, 8192),
+        "attn_qkv_gate": (H, 6 * H), "attn_qkv": (H, 2 * H), "attn_output": (2 * H, H),
         "attn_q": (H, 2 * H), "attn_k": (H, 512), "attn_v": (H, 512),
-        "attn_o": (2 * H, H), "ssm_conv1d": (4, H),
-        "ffn_gate_inp": (H, E), "ffn_gate_shexp": (H, F), "ffn_up_shexp": (H, F),
-        "ffn_down_shexp": (F, H),
-        "ffn_gate_exps": (H, F, E), "ffn_up_exps": (H, F, E),
-        "ffn_down_exps": (F, H, E),
+        "ssm_out": (2 * H, H), "ssm_beta_alpha": (H, 32),
+        "ffn_gate_inp": (H, E), "ffn_gate_inp_shexp": (H, E),
+        "ffn_gate_shexp": (H, F), "ffn_up_shexp": (H, F), "ffn_down_shexp": (F, H),
+        "hc_ffn_up": (256, 8192), "hc_ffn_down_inject": (256, 8192),
+        "ffn_gate_exps": (H, F, E), "ffn_up_exps": (H, F, E), "ffn_down_exps": (F, H, E),
     }
-    want = {k.removesuffix(".weight"): v for k, v in want.items()}
 
     for layer in range(L):
         for suffix, dims in shapes.items():
