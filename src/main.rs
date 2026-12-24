@@ -17,6 +17,7 @@ mod qwen4;
 mod sampler;
 mod server;
 mod spec;
+mod spec_adapt;
 mod techniques;
 mod tiered;
 mod tokenizer;
@@ -871,7 +872,7 @@ fn run_main() -> Result<(), String> {
             "chat" => {
                 let mut sampler = Sampler::new(sampler_cfg);
                 let mut history: Vec<u32> = Vec::new();
-                let mut has_turn = false;
+                let mut _has_turn = false;
                 let mut last_stats: Option<RunStats> = None;
                 let stdin = io::stdin();
                 eprintln!("\n=== ferrous-llm DeepSeek MLA Interactive Chat (live streaming) ===");
@@ -1101,7 +1102,7 @@ fn run_main() -> Result<(), String> {
             "chat" => {
                 let mut sampler = Sampler::new(sampler_cfg);
                 let mut history: Vec<u32> = Vec::new();
-                let mut has_turn = false;
+                let mut _has_turn = false;
                 let mut think_opt = cli.think;
                 let mut last_stats: Option<RunStats> = None;
                 let stdin = io::stdin();
@@ -1379,7 +1380,7 @@ fn run_main() -> Result<(), String> {
             "chat" => {
                 let mut sampler = Sampler::new(sampler_cfg);
                 let mut history: Vec<u32> = Vec::new();
-                let mut has_turn = false;
+                let mut _has_turn = false;
                 let mut think_opt = cli.think;
                 let mut pending_imgs: Vec<String> = cli.images.clone();
                 let mut last_stats: Option<RunStats> = None;
