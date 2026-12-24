@@ -187,15 +187,41 @@ fn compile_with_nvrtc_unix(
 }
 
 #[cfg(windows)]
+fn find_local_nvrtc(manifest_dir: &Path) -> Option<(PathBuf, PathBuf)> {
+    let toolchain = manifest_dir.join(".toolchain");
+    let mut candidates: Vec<(u32, PathBuf, PathBuf)> = Vec::new();
+    for dir in std::fs::read_dir(&toolchain).ok()?.flatten() {
+        let bin = dir.path().join("bin");
+        for entry in std::fs::read_dir(&bin).ok()?.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            // nvrtc64_<version>.dll -> rank by the numeric version so the newest toolkit wins.
+            let Some(ver) = name
+                .strip_prefix("nvrtc64_")
+                .and_then(|s| s.strip_suffix(".dll"))
+                .and_then(|s| s.split('_').next())
+            else {
+                continue;
+            };
+            let Ok(n) = ver.parse::<u32>() else { continue };
+            candidates.push((n, bin.clone(), entry.path()));
+        }
+    }
+    candidates.sort();
+    let (_, bin, dll) = candidates.pop()?;
+    Some((bin, dll))
+}
+
+#[cfg(windows)]
 fn build_kernels(manifest_dir: &Path, kernels_dir: &Path, out_dir: &Path, cuda_arch: &str) {
-    // Fast, MSVC-independent path: if local .toolchain/cuda12/bin/nvrtc64_120_0.dll exists (and no CUDA_PATH override),
-    // compile via official NVIDIA CUDA 12.0 NVRTC -> PTX 8.0 (runs on 2023+ GeForce 528 through 2026 RTX 50-series!).
+    // Fast, MSVC-independent path: a bundled NVRTC under .toolchain/cuda*/bin needs no CUDA Toolkit
+    // install, no admin rights and no MSVC. Pick the newest bundled NVRTC so a Blackwell-era
+    // toolkit (12.8+/13.x) can target sm_120, while CUDA 12.0's PTX 8.0 still covers sm_75..sm_90.
     let explicit_cuda_path = env::var("CUDA_PATH").ok().filter(|s| !s.trim().is_empty());
-    let local_nvrtc_dir = manifest_dir.join(".toolchain").join("cuda12").join("bin");
-    let local_nvrtc_dll = local_nvrtc_dir.join("nvrtc64_120_0.dll");
-    if explicit_cuda_path.is_none() && local_nvrtc_dll.exists() {
-        if compile_with_nvrtc(&local_nvrtc_dir, &local_nvrtc_dll, kernels_dir, out_dir, cuda_arch) {
-            return;
+    if explicit_cuda_path.is_none() {
+        if let Some((local_nvrtc_dir, local_nvrtc_dll)) = find_local_nvrtc(manifest_dir) {
+            if compile_with_nvrtc(&local_nvrtc_dir, &local_nvrtc_dll, kernels_dir, out_dir, cuda_arch) {
+                return;
+            }
         }
     }
 
