@@ -401,7 +401,7 @@ fn parse_args() -> Result<CliArgs, String> {
         }
     }
 
-    if cli.model.is_empty() {
+    if cli.model.is_empty() && !cli.hw_info {
         return Err("Missing required --model <file.gguf>".into());
     }
     // Speculative decoding (MTP / DFlash2 / N-Gram) verifies greedy argmax drafts on GPU (16 B D2H vs 4 MB logits!).
