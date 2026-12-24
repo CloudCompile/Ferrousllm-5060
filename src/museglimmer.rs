@@ -388,12 +388,12 @@ impl MuseGlimmerModel {
                 self.x_norm.ptr, self.x_q8.ptr, dim as i32, eps, 1, stream,
             )?;
             self.dbg_sync(stream, "attn_norm")?;
-            if il == 0 { self.dump("x_norm", self.x_norm.ptr, dim); }
+            if il == 0 && self.kv_pos == 0 { self.dump("x_norm", self.x_norm.ptr, dim); }
 
             // gate is wqkv_gate @ attn_inp, i.e. the post-attn_norm hidden state
             self.mm(&l.w_gate, self.x_norm.ptr, self.x_q8.ptr, self.gate.ptr)?;
             self.dbg_sync(stream, "gate")?;
-            if il == 0 { self.dump("gate", self.gate.ptr, self.cfg.n_heads * self.cfg.head_dim); }
+            if il == 0 && self.kv_pos == 0 { self.dump("gate", self.gate.ptr, self.cfg.n_heads * self.cfg.head_dim); }
 
             self.mm(&l.wq, self.x_norm.ptr, self.x_q8.ptr, self.q.ptr)?;
             self.dbg_sync(stream, "wq")?;
@@ -401,7 +401,7 @@ impl MuseGlimmerModel {
             self.dbg_sync(stream, "wk")?;
             self.mm(&l.wv, self.x_norm.ptr, self.x_q8.ptr, self.v.ptr)?;
             self.dbg_sync(stream, "wv")?;
-            if il == 0 {
+            if il == 0 && self.kv_pos == 0 {
                 self.dump("q", self.q.ptr, self.cfg.n_heads * self.cfg.head_dim);
                 self.dump("k", self.k.ptr, self.cfg.n_kv_heads * self.cfg.head_dim);
                 self.dump("v", self.v.ptr, self.cfg.n_kv_heads * self.cfg.head_dim);
@@ -412,7 +412,7 @@ impl MuseGlimmerModel {
             self.dbg_sync(stream, "qknorm_q")?;
             self.kernels.rms_norm_heads(&self.cuda, self.k.ptr, l.k_norm.ptr, n_kv_heads, head_dim, eps, 1, stream)?;
             self.dbg_sync(stream, "qknorm_k")?;
-            if il == 0 {
+            if il == 0 && self.kv_pos == 0 {
                 self.dump("q_normed", self.q.ptr, self.cfg.n_heads * self.cfg.head_dim);
                 self.dump("k_normed", self.k.ptr, self.cfg.n_kv_heads * self.cfg.head_dim);
             }
@@ -425,7 +425,7 @@ impl MuseGlimmerModel {
                 )?;
             }
 
-            if il == 0 {
+            if il == 0 && self.kv_pos == 0 {
                 self.dump("q_rope", self.q.ptr, self.cfg.n_heads * self.cfg.head_dim);
                 self.dump("k_rope", self.k.ptr, self.cfg.n_kv_heads * self.cfg.head_dim);
             }
@@ -448,7 +448,7 @@ impl MuseGlimmerModel {
                 n_heads, n_kv_heads, head_dim, start_pos, 0, window, scale, 1, 0, 0, stream,
             )?;
             self.dbg_sync(stream, "attention")?;
-            if il == 0 { self.dump("attn_out", self.attn_out.ptr, self.cfg.n_heads * self.cfg.head_dim); }
+            if il == 0 && self.kv_pos == 0 { self.dump("attn_out", self.attn_out.ptr, self.cfg.n_heads * self.cfg.head_dim); }
             if !fuse_q8 {
                 self.kernels.quantize_q8_1(&self.cuda, self.attn_out.ptr, self.attn_out_q8.ptr, q_dim, 1, stream)?;
             }
@@ -457,13 +457,13 @@ impl MuseGlimmerModel {
             // x currently holds the layer input, so keep a copy for the residual add.
             self.mm(&l.wo, self.attn_out.ptr, self.attn_out_q8.ptr, self.tmp.ptr)?;
             self.dbg_sync(stream, "wo")?;
-            if il == 0 { self.dump("wo", self.tmp.ptr, dim); }
+            if il == 0 && self.kv_pos == 0 { self.dump("wo", self.tmp.ptr, dim); }
             self.kernels.rms_norm(&self.cuda, self.tmp.ptr, l.attn_post_norm.ptr, self.tmp.ptr, dim as i32, self.cfg.post_norm_eps, 1, stream)?;
             self.dbg_sync(stream, "attn_post_norm")?;
-            if il == 0 { self.dump("attn_post", self.tmp.ptr, dim); }
+            if il == 0 && self.kv_pos == 0 { self.dump("attn_post", self.tmp.ptr, dim); }
             self.kernels.vec_add(&self.cuda, self.x.ptr, self.tmp.ptr, dim as i32, stream)?;
             self.dbg_sync(stream, "attn_residual")?;
-            if il == 0 { self.dump("x_res", self.x.ptr, dim); }
+            if il == 0 && self.kv_pos == 0 { self.dump("x_res", self.x.ptr, dim); }
 
             // FFN
             self.kernels.rms_norm_and_q8_1(
@@ -474,7 +474,7 @@ impl MuseGlimmerModel {
             self.dbg_sync(stream, "ffn_gate")?;
             self.mm(&l.ffn_up, self.x_norm.ptr, self.x_q8.ptr, self.ffn_up.ptr)?;
             self.dbg_sync(stream, "ffn_up")?;
-            if il == 0 {
+            if il == 0 && self.kv_pos == 0 {
                 self.dump("ffn_gate_out", self.ffn_gate.ptr, self.cfg.ffn_dim);
                 self.dump("ffn_up_out", self.ffn_up.ptr, self.cfg.ffn_dim);
             }
@@ -484,13 +484,13 @@ impl MuseGlimmerModel {
             )?;
             self.mm(&l.ffn_down, self.ffn_gate.ptr, self.ffn_q8.ptr, self.tmp.ptr)?;
             self.dbg_sync(stream, "ffn_down")?;
-            if il == 0 { self.dump("ffn_down", self.tmp.ptr, dim); }
+            if il == 0 && self.kv_pos == 0 { self.dump("ffn_down", self.tmp.ptr, dim); }
             self.kernels.rms_norm(&self.cuda, self.tmp.ptr, l.ffn_post_norm.ptr, self.tmp.ptr, dim as i32, self.cfg.post_norm_eps, 1, stream)?;
             self.dbg_sync(stream, "ffn_post_norm")?;
-            if il == 0 { self.dump("ffn_post", self.tmp.ptr, dim); }
+            if il == 0 && self.kv_pos == 0 { self.dump("ffn_post", self.tmp.ptr, dim); }
             self.kernels.vec_add(&self.cuda, self.x.ptr, self.tmp.ptr, dim as i32, stream)?;
             self.dbg_sync(stream, "ffn_residual")?;
-            if il == 0 { self.dump("x_res2", self.x.ptr, dim); }
+            if il == 0 && self.kv_pos == 0 { self.dump("x_res2", self.x.ptr, dim); }
 
             let _ = kv_dim;
         }
