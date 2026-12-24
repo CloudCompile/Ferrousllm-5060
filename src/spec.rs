@@ -276,6 +276,13 @@ pub fn generate_incremental_abortable(
     let mut t_steady_start = t_decode;
     let mut steady_start_toks = 0usize;
 
+    // Opt-in: verify only as many drafts as recent acceptance justifies (see spec_adapt).
+    // Off by default, and it can only shorten the verify batch, never lengthen it.
+    let adapt_enabled = std::env::var("FERROUS_ADAPTIVE_SPEC")
+        .map(|v| matches!(v.trim(), "1" | "true" | "yes"))
+        .unwrap_or(false);
+    let mut adapt: Option<crate::spec_adapt::AdaptiveDepth> = None;
+
     while generated.len() < max_new_tokens {
         let rem = max_new_tokens - generated.len();
         if target.kv.pos + 2 >= target.kv.max_seq {
@@ -369,7 +376,13 @@ pub fn generate_incremental_abortable(
                 break;
             }
         } else {
-            let m = proposed.len();
+            let m = if adapt_enabled {
+                let a = adapt
+                    .get_or_insert_with(|| crate::spec_adapt::AdaptiveDepth::new(proposed.len(), proposed.len()));
+                proposed.len().min(a.depth())
+            } else {
+                proposed.len()
+            };
             let kv_before = target.kv.pos;
             let conv_snap = if target.cfg.arch == crate::model::ModelArch::Lfm2Moe {
                 Some(target.snapshot_conv_states()?)
@@ -424,6 +437,9 @@ pub fn generate_incremental_abortable(
             }
 
             stats.spec_accepted += accepted as u64;
+            if let Some(ref mut a) = adapt {
+                a.observe(accepted, m);
+            }
 
             if !stopped {
                 let bonus_tok = if let Some(corr) = final_next {
