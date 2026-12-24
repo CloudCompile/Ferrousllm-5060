@@ -12,6 +12,7 @@ mod model;
 mod nemochonk;
 mod profiler;
 mod quant;
+mod museglimmer;
 mod qwen35;
 mod qwen4;
 mod quest;
@@ -959,6 +960,37 @@ fn run_main() -> Result<(), String> {
             }
             other => return Err(format!("Unknown subcommand: {other}")),
         }
+    }
+
+    // Muse Glimmer 1.5 (dense, 3 sliding-window + 1 full attention per block).
+    if peek_arch == "muse-glimmer" {
+        let t_opts = LoadOptions {
+            max_ctx: cli.ctx,
+            vram_budget_mb: cli.vram_mb,
+            ram_cache_mb: cli.ram_mb,
+            cpu_threads: cli.threads,
+            max_batch: 1,
+            decode_batch: 1,
+            force_cpu_only: cli.cpu_only,
+            preload: cli.preload,
+            kv_type_k: cli.kv_type_k,
+            kv_type_v: cli.kv_type_v,
+        };
+        let mut mg = museglimmer::MuseGlimmerModel::load(&cli.model, Arc::clone(&cuda), Arc::clone(&kernels), &t_opts)?;
+        let formatted = if cli.chat {
+            mg.tokenizer.format_chat_ex(&cli.prompt, cli.system.as_deref(), cli.think)
+        } else {
+            cli.prompt.clone()
+        };
+        let prompt_tokens = mg.tokenizer.encode(&formatted, if cli.no_bos { Some(false) } else { None });
+        let mut sampler = Sampler::new(build_sampler_cfg(&cli));
+        let mut printer = StreamPrinter::new();
+        let (_toks, stats) = mg.generate(&prompt_tokens, cli.max_tokens, &mut sampler, |tok, tkr| {
+            printer.push_token(tok, tkr);
+        })?;
+        printer.finish();
+        stats.print_summary(false);
+        return Ok(());
     }
 
     // Detect Qwen3.5 / Qwen3.8 Hybrid-Dense (`qwen35`) architecture early and dispatch to Qwen35Model!
