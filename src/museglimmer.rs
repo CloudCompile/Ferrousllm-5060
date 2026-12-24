@@ -308,6 +308,14 @@ impl MuseGlimmerModel {
     }
 
     #[inline]
+    fn dbg_sync(&self, stream: crate::cuda::CuStream, op: &str) -> Result<(), String> {
+        if std::env::var_os("FERROUS_MG_DEBUG").is_none() {
+            return Ok(());
+        }
+        self.cuda.sync_stream(stream).map_err(|e| format!("muse-glimmer {op}: {e}"))
+    }
+
+    #[inline]
     fn mm(&self, w: &Dense, x: CuDevicePtr, x_q8: CuDevicePtr, y: CuDevicePtr) -> Result<(), String> {
         self.kernels.gemv(
             &self.cuda,
@@ -360,14 +368,20 @@ impl MuseGlimmerModel {
             // gate comes from the *pre-norm* hidden state
             self.kernels.quantize_q8_1(&self.cuda, self.x.ptr, self.x_q8_raw.ptr, dim as i32, 1, stream)?;
             self.mm(&l.w_gate, self.x.ptr, self.x_q8_raw.ptr, self.gate.ptr)?;
+            self.dbg_sync(stream, "gate")?;
 
             self.mm(&l.wq, self.x_norm.ptr, self.x_q8.ptr, self.q.ptr)?;
+            self.dbg_sync(stream, "wq")?;
             self.mm(&l.wk, self.x_norm.ptr, self.x_q8.ptr, self.k.ptr)?;
+            self.dbg_sync(stream, "wk")?;
             self.mm(&l.wv, self.x_norm.ptr, self.x_q8.ptr, self.v.ptr)?;
+            self.dbg_sync(stream, "wv")?;
 
             // QK-RMSNorm per head (absorbed qk_scale is baked into the GGUF weights)
             self.kernels.rms_norm_heads(&self.cuda, self.q.ptr, l.q_norm.ptr, n_heads, head_dim, eps, 1, stream)?;
+            self.dbg_sync(stream, "qknorm_q")?;
             self.kernels.rms_norm_heads(&self.cuda, self.k.ptr, l.k_norm.ptr, n_kv_heads, head_dim, eps, 1, stream)?;
+            self.dbg_sync(stream, "qknorm_k")?;
 
             // Sliding layers are RoPE; the full-attention layers are NoPE.
             if self.cfg.is_sliding[il] {
@@ -382,6 +396,7 @@ impl MuseGlimmerModel {
                 self.k_cache[il].ptr, self.v_cache[il].ptr,
                 n_kv_heads, head_dim, start_pos, 0, self.max_seq as i32, 1, 0, 0, stream,
             )?;
+            self.dbg_sync(stream, "kv_update")?;
 
             let window = if self.cfg.is_sliding[il] { self.cfg.sliding_window as i32 } else { 0 };
             let scale = 1.0 / (head_dim as f32).sqrt();
@@ -393,6 +408,7 @@ impl MuseGlimmerModel {
                 if fuse_q8 { self.attn_out_q8.ptr } else { 0 },
                 n_heads, n_kv_heads, head_dim, start_pos, 0, window, scale, 1, 0, 0, stream,
             )?;
+            self.dbg_sync(stream, "attention")?;
             if !fuse_q8 {
                 self.kernels.quantize_q8_1(&self.cuda, self.attn_out.ptr, self.attn_out_q8.ptr, q_dim, 1, stream)?;
             }
@@ -400,6 +416,7 @@ impl MuseGlimmerModel {
             // o_proj writes straight into x (add), then post-norm + residual.
             // x currently holds the layer input, so keep a copy for the residual add.
             self.mm(&l.wo, self.attn_out.ptr, self.attn_out_q8.ptr, self.q.ptr)?;
+            self.dbg_sync(stream, "wo")?;
             self.kernels.rms_norm(&self.cuda, self.q.ptr, l.attn_post_norm.ptr, self.q.ptr, dim as i32, self.cfg.post_norm_eps, 1, stream)?;
             self.kernels.vec_add(&self.cuda, self.x.ptr, self.q.ptr, dim as i32, stream)?;
 
@@ -409,12 +426,15 @@ impl MuseGlimmerModel {
                 self.x_norm.ptr, self.x_q8.ptr, dim as i32, eps, 1, stream,
             )?;
             self.mm(&l.ffn_gate, self.x_norm.ptr, self.x_q8.ptr, self.ffn_gate.ptr)?;
+            self.dbg_sync(stream, "ffn_gate")?;
             self.mm(&l.ffn_up, self.x_norm.ptr, self.x_q8.ptr, self.ffn_up.ptr)?;
+            self.dbg_sync(stream, "ffn_up")?;
             self.kernels.swiglu_and_q8_1(
                 &self.cuda, self.ffn_gate.ptr, self.ffn_up.ptr, self.ffn_q8.ptr,
                 self.cfg.ffn_dim as i32, 1, stream,
             )?;
             self.mm(&l.ffn_down, self.ffn_gate.ptr, self.ffn_q8.ptr, self.q.ptr)?;
+            self.dbg_sync(stream, "ffn_down")?;
             self.kernels.rms_norm(&self.cuda, self.q.ptr, l.ffn_post_norm.ptr, self.q.ptr, dim as i32, self.cfg.post_norm_eps, 1, stream)?;
             self.kernels.vec_add(&self.cuda, self.x.ptr, self.q.ptr, dim as i32, stream)?;
 
