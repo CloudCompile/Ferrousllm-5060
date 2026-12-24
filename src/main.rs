@@ -479,6 +479,22 @@ fn apply_qwen4_profile(cli: &mut CliArgs, arch: &str, tech: &techniques::Techniq
     }
 }
 
+/// Qwen3.8-27B and its abliterated builds are dense hybrids — 64 layers of Gated DeltaNet
+/// plus full attention on the `qwen35` path, no expert pool. That path has its own loader
+/// and no speculative decoding, so say so rather than let --spec silently do nothing.
+fn apply_qwen35_profile(cli: &mut CliArgs, arch: &str) {
+    if arch != "qwen35" {
+        return;
+    }
+    if !cli.ctx_explicit {
+        cli.ctx = 16_384;
+        eprintln!("[qwen35] --ctx defaulted to 16384 for this dense hybrid (pass --ctx to override)");
+    }
+    if cli.spec != "none" {
+        eprintln!("[qwen35] --spec {} is not wired into this loader yet; running plain decode", cli.spec);
+    }
+}
+
 fn print_hw_info(hw: &hwprofile::HwProfile) {
     println!("device       : {}", hw.device);
     println!("compute      : {} ({} SMs, {} MB L2)", hw.arch_name(), hw.sm_count, hw.l2_mb);
@@ -748,6 +764,7 @@ fn run_main() -> Result<(), String> {
     };
 
     apply_qwen4_profile(&mut cli, &peek_arch, &tech);
+    apply_qwen35_profile(&mut cli, &peek_arch);
 
     // Detect DeepSeek-V2 / V3 / R1 / Moonlight (`deepseek2`) MLA + MoE architecture early!
     if peek_arch == "deepseek2" {

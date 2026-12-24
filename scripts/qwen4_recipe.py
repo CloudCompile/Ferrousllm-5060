@@ -85,20 +85,21 @@ DEFAULT = {
 }
 
 # Dense hybrid (Qwen3.8-27B, arch `qwen35`): no routed experts and no PLE table, so the
-# budget is a single pool and the usual 4-bit rule applies — protect what is small and
-# expensive to move (attention, GDN/SSM, norms), spend the rest on the wide FFN matrices.
+# budget is one pool. Tuned for a 16 GB-RAM box: the wide FFN carries the 27B and takes the
+# cut, while attention, GDN/SSM, embed/head and norms stay high. Lands near 3.4 bpw, i.e.
+# what the popular "Q3_K_XL" ladder entry is doing.
 DENSE = {
-    "attn": "Q6_K",
-    "recurrent": "Q6_K",
-    "router": "Q6_K",
-    "shared_expert": "Q6_K",
-    "ffn_dense": "Q5_K",
+    "attn": "Q5_K",
+    "recurrent": "Q5_K",
+    "router": "Q5_K",
+    "shared_expert": "Q5_K",
+    "ffn_dense": "Q3_K",
     "norm": "F32",
-    "embed_head": "Q6_K",
-    "engram": "Q6_K",
-    "experts_gate_up": "Q5_K",
-    "experts_down": "Q5_K",
-    "other": "Q6_K",
+    "embed_head": "Q5_K",
+    "engram": "Q5_K",
+    "experts_gate_up": "Q3_K",
+    "experts_down": "Q3_K",
+    "other": "Q5_K",
 }
 
 STREAMED = {"experts_gate_up", "experts_down", "engram"}
@@ -297,7 +298,7 @@ def self_test():
     ]
     name, prof = pick_profile(q38)
     assert name == "qwen35-dense", name
-    assert prof["ffn_dense"] == "Q5_K", prof["ffn_dense"]
+    assert prof["ffn_dense"] == "Q3_K", prof["ffn_dense"]
     fams = {family_of(n) for n, _d, _t in q38}
     assert "experts_gate_up" not in fams, "no tensor of a dense model may map to the expert family"
     print(f"  dense profile picked: {name}, families {sorted(fams)}")

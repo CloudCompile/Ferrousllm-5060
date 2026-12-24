@@ -298,7 +298,7 @@ impl Qwen35Model {
         opts: &LoadOptions,
     ) -> Result<Self, String> {
         let t0 = Instant::now();
-        let gguf = GgufFile::open(path)?;
+        let gguf = GgufFile::open_all_splits(path)?;
         let cfg = Qwen35Config::from_gguf(&gguf)?;
         let tokenizer = Tokenizer::from_gguf(&gguf)?;
 
