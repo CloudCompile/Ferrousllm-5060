@@ -986,6 +986,9 @@ fn run_main() -> Result<(), String> {
         let mut sampler = Sampler::new(build_sampler_cfg(&cli));
         let mut printer = StreamPrinter::new();
         let (_toks, stats) = mg.generate(&prompt_tokens, cli.max_tokens, &mut sampler, |tok, tkr| {
+            if std::env::var_os("FERROUS_MG_TOKENS").is_some() {
+                eprintln!("[mg-tok] {} {:?} stop={}", tok, tkr.decode_token_bytes(tok), tkr.is_stop(tok));
+            }
             printer.push_token(tok, tkr);
         })?;
         printer.finish();
