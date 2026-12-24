@@ -90,19 +90,21 @@ pursued; documented so it does not get re-litigated.
 
 ## 3. MoE streaming techniques
 
-### 3.1 Routing-aware prefetch across layers — **stub**, high value
-- **What**: predict layer N+1's expert set while layer N computes, so the NVMe read overlaps
-  the forward pass. Two published forms: a trained "prerouter" off layer N's post-attention
-  norm (arXiv 2609.18063, ~2× end-to-end), or a cheap statistical predictor from sequence
-  context + inter-layer correlation (MG-MoE, −26.3% TPOT).
-- **What we already have**: `shadow_router`, `prefetch_reserved`, `alloc_prefetch_slot_lfu`,
-  and the NVMe reader's double-buffered pinned staging. The machinery exists; what is missing
-  is a *predictor* feeding it a layer ahead.
-- **Gain**: on this box the NVMe tier is the bottleneck, so this is the single largest expected
-  win after KV sparsity. A 40-layer model gives 40 overlap opportunities per token.
-- **Cost**: Rust only — a predictor over `h_router` history plus a scheduler change. No kernel
-  work. **This is the best effort/return item in the document.**
-- **Switch**: `--enable preroute:lookahead=1`
+### 3.1 Routing-aware prefetch across layers — **ALREADY IMPLEMENTED**
+- **Correction**: this was ranked first before reading the code. It is already built.
+  `Qwen4Model::launch_shadow_prefetch_next` applies the *next layer's* router weights to the
+  current hidden state (`shadow_router`, a real tensor scored by the same GEMV path), ranks the
+  predicted experts, drops any that are already resident, allocates prefetch slots with
+  `alloc_prefetch_slot_lfu`, submits one direct NVMe wave, and defers completion until the next
+  layer consumes it. Mispredictions are discarded back to scratch with zero warm evictions.
+- **This is exactly the published "prerouter" design** (arXiv 2609.18063): the head owned by
+  layer N predicts layer N+1's routing so the SSD read overlaps the current forward pass.
+- **Gate**: `shadow_prefetch_en = residency < 0.55`, i.e. it turns itself on precisely when the
+  model is streaming rather than resident. Depth is `FERROUS_QWEN4_PFK` (default 2 on decode,
+  0 on multi-token verify where cold misses already saturate queue depth).
+- **Same machinery exists in the generic MoE path** (`src/model.rs`), so it is not Qwen4-only.
+- **What is left**: tuning. The default `pf_k=2` is a guess; deriving it from measured accuracy
+  of the shadow router and NVMe queue depth is a real, measurable improvement.
 
 ### 3.2 Nested-precision experts (APRO-MoE) — **stub**
 - **What**: keep an executable low-precision base of *every* expert resident in RAM/VRAM, and
@@ -162,7 +164,8 @@ decode-shaped (bandwidth-bound) where this changes little.
 
 ## 6. Recommended order
 
-1. `preroute` (3.1) — Rust only, largest expected gain, no GPU-validated kernel risk.
+1. `preroute` tuning (3.1) — **the scheduler already exists**; what is missing is choosing `pf_k`
+   from measured shadow-router accuracy instead of a constant. Rust only.
 2. `adaptive-spec` (4.1) — Rust only, builds on a path that already works.
 3. `quest-kv` (2.1) — kernel work, needs a needle test to tune `ε`.
 4. `kv2` (2.2) — kernel work, unblocks long agent transcripts.
