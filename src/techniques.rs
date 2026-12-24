@@ -48,7 +48,7 @@ impl Technique {
             Technique::QuestKv => "page min/max metadata + page-skip loop not built yet",
             Technique::Kv2 => "2-bit KV layout and dot kernels not built yet",
             Technique::Evict => "eviction policy not built yet",
-            Technique::Preroute => "routing predictor not built yet",
+            Technique::Preroute => return None,
             Technique::IoPriority => "I/O coordinator not built yet",
             Technique::AdaptiveSpec => "adaptive depth controller not built yet",
             Technique::CpAsync => "multi-stage cp.async kernels not built yet",
@@ -189,6 +189,11 @@ impl Techniques {
                     r.technique.name()
                 ),
                 None => eprintln!("[tech] {}{detail}: active", r.technique.name()),
+            }
+            if r.technique == Technique::Preroute {
+                eprintln!(
+                    "[tech]   shadow-router prefetch is built in; depth is FERROUS_QWEN4_PFK                      (default 2 on decode, 0 on multi-token verify)"
+                );
             }
         }
     }
