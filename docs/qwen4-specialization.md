@@ -100,8 +100,9 @@ pursued; documented so it does not get re-litigated.
 - **This is exactly the published "prerouter" design** (arXiv 2609.18063): the head owned by
   layer N predicts layer N+1's routing so the SSD read overlaps the current forward pass.
 - **Gate**: `shadow_prefetch_en = residency < 0.55`, i.e. it turns itself on precisely when the
-  model is streaming rather than resident. Depth is `FERROUS_QWEN4_PFK` (default 2 on decode,
-  0 on multi-token verify where cold misses already saturate queue depth).
+  model is streaming rather than resident. Depth is `--enable preroute:N` (clamped to 6) or the
+  `FERROUS_QWEN4_PFK` env var, defaulting to 2 on decode and 0 on multi-token verify where
+  cold misses already saturate queue depth.
 - **Same machinery exists in the generic MoE path** (`src/model.rs`), so it is not Qwen4-only.
 - **What is left**: tuning. The default `pf_k=2` is a guess; deriving it from measured accuracy
   of the shadow router and NVMe queue depth is a real, measurable improvement.
@@ -124,7 +125,7 @@ pursued; documented so it does not get re-litigated.
 
 ## 4. Decoding techniques
 
-### 4.1 Native MTP with adaptive verification depth — **partial**
+### 4.1 Native MTP with adaptive verification depth — **built**
 - **What we have**: `--spec mtp` drives the model's own MTP head (block 40). Upstream measured
   18.8 → 36.6 T/s and up to 51.2 T/s on a 4070 with 78% acceptance.
 - **What to add**: dynamic `k`. Published guidance (STBLarge) is that the number of draft
@@ -132,7 +133,9 @@ pursued; documented so it does not get re-litigated.
   adaptive controllers give most of the win with no retraining.
 - **Cost**: Rust only, in `spec.rs`. Track per-slot acceptance, modulate `spec_k` on a slow
   moving average.
-- **Switch**: `--enable adaptive-spec` (needs `--spec mtp`)
+- **Switch**: `--enable adaptive-spec` (needs `--spec mtp`). Implemented in
+  `src/spec_adapt.rs`: an EMA of accepted/shortened drafts with a 4-step cooldown, and it can
+  only shorten the verify batch — never exceed `--spec-k`.
 
 ### 4.2 N-gram prompt lookup — **have it**
 `--spec ngram` already runs. For agentic editing (long shared prefixes) it is the cheapest

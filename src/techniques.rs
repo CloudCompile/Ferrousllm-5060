@@ -7,6 +7,13 @@
 //! benchmark run can record exactly which experiment it was running.
 
 use std::fmt;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+/// Set by `--enable adaptive-spec`; read by the speculative controller in `spec`.
+pub static ADAPTIVE_SPEC: AtomicBool = AtomicBool::new(false);
+/// Set by `--enable preroute:N`; read by the shadow-router prefetch in `qwen4`.
+/// Zero means "not requested" so the built-in decode/verify defaults still apply.
+pub static PREROUTE_LOOKAHEAD: AtomicUsize = AtomicUsize::new(0);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Technique {
@@ -50,7 +57,7 @@ impl Technique {
             Technique::Evict => "eviction policy not built yet",
             Technique::Preroute => return None,
             Technique::IoPriority => "I/O coordinator not built yet",
-            Technique::AdaptiveSpec => "adaptive depth controller not built yet",
+            Technique::AdaptiveSpec => return None,
             Technique::CpAsync => "multi-stage cp.async kernels not built yet",
             Technique::Nested => "nested-precision packing not built yet",
         })
@@ -174,6 +181,13 @@ impl Techniques {
         }
     }
 
+    /// Push the parsed switches into the atomics the hot paths read. Call once, before
+    /// the first token — the controllers poll them, they are not read per token.
+    pub fn apply(&self) {
+        ADAPTIVE_SPEC.store(self.adaptive_spec, Ordering::Relaxed);
+        PREROUTE_LOOKAHEAD.store(self.preroute_lookahead.unwrap_or(0), Ordering::Relaxed);
+    }
+
     /// Log what was asked for and what actually happens today.
     pub fn report(&self) {
         for r in &self.requested {
@@ -192,12 +206,41 @@ impl Techniques {
             }
             if r.technique == Technique::Preroute {
                 eprintln!(
-                    "[tech]   shadow-router prefetch is built in; depth is FERROUS_QWEN4_PFK                      (default 2 on decode, 0 on multi-token verify)"
+                    "[tech]   shadow-router prefetch is built in; depth defaults to 2 on decode, 0 on multi-token verify"
                 );
             }
         }
     }
 
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn apply_publishes_only_the_built_techniques() {
+        let t = Techniques::parse(&["adaptive-spec,preroute:3".to_string()]).unwrap();
+        t.apply();
+        assert!(ADAPTIVE_SPEC.load(Ordering::Relaxed));
+        assert_eq!(PREROUTE_LOOKAHEAD.load(Ordering::Relaxed), 3);
+        assert_eq!(Technique::AdaptiveSpec.stub_reason(), None);
+        assert_eq!(Technique::Preroute.stub_reason(), None);
+
+        let off = Techniques::parse(&["kv2".to_string()]).unwrap();
+        off.apply();
+        assert!(!ADAPTIVE_SPEC.load(Ordering::Relaxed));
+        assert_eq!(PREROUTE_LOOKAHEAD.load(Ordering::Relaxed), 0);
+        assert!(Technique::Kv2.stub_reason().is_some());
+    }
+
+    #[test]
+    fn preroute_lookahead_defaults_to_one_and_rejects_junk() {
+        let t = Techniques::parse(&["preroute".to_string()]).unwrap();
+        assert_eq!(t.preroute_lookahead, Some(1));
+        assert!(Techniques::parse(&["preroute:x".to_string()]).is_err());
+        assert!(Techniques::parse(&["nope".to_string()]).is_err());
+    }
 }
 
 /// Architectures that are understood but not implemented, so a clear error beats a

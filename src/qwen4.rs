@@ -1700,8 +1700,10 @@ impl Qwen4Model {
             .and_then(|s| s.parse().ok());
         // On B > 1 speculative verify steps, cold misses already saturate QD=30 NVMe; default to 0 wasted
         // shadow prefetches unless explicitly requested via FERROUS_QWEN4_PFK!
+        let pf_k_flag = crate::techniques::PREROUTE_LOOKAHEAD.load(std::sync::atomic::Ordering::Relaxed);
         let pf_k = match pf_k_env {
             Some(v) => v.min(6),
+            None if pf_k_flag > 0 => pf_k_flag.min(6),
             None => if b_cnt > 1 { 0 } else { 2 },
         };
         if pf_k == 0 {

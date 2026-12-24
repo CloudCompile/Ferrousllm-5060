@@ -475,7 +475,7 @@ fn apply_qwen4_profile(cli: &mut CliArgs, arch: &str, tech: &techniques::Techniq
     if cli.spec == "none" {
         eprintln!("[qwen4] tip: --spec mtp uses the model's built-in MTP head; --spec ngram helps on long shared prefixes");
     } else if tech.adaptive_spec {
-        eprintln!("[qwen4] adaptive-spec: requested, currently a stub (see docs/qwen4-specialization.md)");
+        eprintln!("[qwen4] adaptive-spec: verification depth now follows measured acceptance, capped at --spec-k");
     }
 }
 
@@ -670,6 +670,7 @@ fn run_main() -> Result<(), String> {
         return cmd_tokenize(&cli);
     }
     tech.report();
+    tech.apply();
 
     let cuda = Arc::new(CudaContext::new(0)?);
     let hw = hwprofile::HwProfile::detect(&cuda);
