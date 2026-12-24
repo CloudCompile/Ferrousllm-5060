@@ -174,3 +174,31 @@ decode-shaped (bandwidth-bound) where this changes little.
 
 Each of 1–5 is independently switchable and independently measurable, which is the point of
 the flag scaffolding: we can A/B every one of them on the real card without forking the code.
+
+## 7. Quantisation recipe generator
+
+`scripts/qwen4_recipe.py` emits a per-tensor `llama-quantize --tensor-type-file` for
+Qwen4-35B-A3B, and reports the byte budget split into the two pools that matter on an 8 GB
+card:
+
+- **resident** — attention, recurrent (GDN/SSM), router, shared expert, embed/head: kept at
+  Q6_K/Q8_0 so the dense path does not degrade.
+- **streamed** — routed experts and the PLE/Engram table: pushed to IQ3_XXS/IQ2_XXS, since
+  this is ~93% of the weights and the only pool large enough to trade precision for speed.
+
+```sh
+python3 scripts/qwen4_recipe.py model-BF16.gguf --vram 6 --ram 9
+python3 scripts/qwen4_recipe.py model-BF16.gguf --experts IQ2_XXS --dense Q5_K
+python3 scripts/qwen4_recipe.py --self-test
+```
+
+On a synthetic Qwen4-shaped model (40 layers, 256 experts, hidden 2048, vocab 248320 — 34.6B
+params) the default recipe lands at 1.47 GiB resident / 11.75 GiB streamed, and IQ2_XXS
+experts drop the streamed pool to 8.00 GiB. Both are estimates from block sizes; the real
+number comes from running quantize, which is why `--self-test` checks the accounting rather
+than the sizes.
+
+Tensor family assignment is by name pattern, so run it against the real BF16 GGUF before
+trusting it — `per_layer_token_embd` and `ffn_*_exps` are inferred from the published
+architecture, not from a file we have loaded.
+
