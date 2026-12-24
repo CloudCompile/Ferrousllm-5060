@@ -229,9 +229,9 @@ impl MuseGlimmerModel {
             }
             layers.push(Layer {
                 attn_norm: load_vec(&gguf, &format!("{pre}.attn_norm.weight"), &cuda)?,
-                attn_post_norm: load_vec(&gguf, &format!("{pre}.attn_post_norm.weight"), &cuda)?,
+                attn_post_norm: load_vec(&gguf, &format!("{pre}.post_attention_norm.weight"), &cuda)?,
                 ffn_norm: load_vec(&gguf, &format!("{pre}.ffn_norm.weight"), &cuda)?,
-                ffn_post_norm: load_vec(&gguf, &format!("{pre}.ffn_post_norm.weight"), &cuda)?,
+                ffn_post_norm: load_vec(&gguf, &format!("{pre}.post_ffw_norm.weight"), &cuda)?,
                 q_norm: load_vec(&gguf, &format!("{pre}.attn_q_norm.weight"), &cuda)?,
                 k_norm: load_vec(&gguf, &format!("{pre}.attn_k_norm.weight"), &cuda)?,
                 wq: Dense::load(&gguf, &format!("{pre}.attn_q.weight"), &cuda)?,
