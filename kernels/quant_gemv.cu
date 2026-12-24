@@ -1,4 +1,5 @@
 #include "common.cuh"
+#include "iq_tables.cuh"
 
 // ============================================================================
 // On-the-fly FP32 -> Q8_1 activation quantizer (32 threads = 1 block of 32)
@@ -121,6 +122,94 @@ extern "C" __global__ void swiglu_and_q8_1(
     size_t idx = (size_t)b * K + (blk << 5) + lane;
     float g = gate[idx];
     float v = (g / (1.0f + expf(-g))) * up[idx];
+
+    float amax = fabsf(v);
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
+    }
+    float d = amax / 127.0f;
+    float id = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+    int q = __float2int_rn(v * id);
+    if (q > 127) q = 127;
+    if (q < -127) q = -127;
+
+    int qsum = q;
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        qsum += __shfl_xor_sync(0xffffffffu, qsum, off);
+    }
+
+    block_q8_1* out = &out_q8[(size_t)b * nb + blk];
+    out->qs[lane] = (int8_t)q;
+    if (lane == 0) {
+        out->ds = make_float2(d, d * (float)qsum);
+    }
+}
+
+// ============================================================================
+// Fused GeGLU + Q8_1 Quantize (Gemma 2 / Gemma 3)
+// ============================================================================
+extern "C" __global__ void geglu_and_q8_1(
+    const float* __restrict__ gate,
+    const float* __restrict__ up,
+    block_q8_1* __restrict__ out_q8,
+    int K
+) {
+    int blk = blockIdx.x;
+    int b = blockIdx.y;
+    int lane = threadIdx.x;
+    int nb = K >> 5;
+    if (blk >= nb) return;
+
+    size_t idx = (size_t)b * K + (blk << 5) + lane;
+    float g = gate[idx];
+    float inner = 0.7978845608028654f * (g + 0.044715f * g * g * g);
+    float v = (0.5f * g * (1.0f + tanhf(inner))) * up[idx];
+
+    float amax = fabsf(v);
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
+    }
+    float d = amax / 127.0f;
+    float id = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+    int q = __float2int_rn(v * id);
+    if (q > 127) q = 127;
+    if (q < -127) q = -127;
+
+    int qsum = q;
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        qsum += __shfl_xor_sync(0xffffffffu, qsum, off);
+    }
+
+    block_q8_1* out = &out_q8[(size_t)b * nb + blk];
+    out->qs[lane] = (int8_t)q;
+    if (lane == 0) {
+        out->ds = make_float2(d, d * (float)qsum);
+    }
+}
+
+// ============================================================================
+// Fused Split-SwiGLU + Q8_1 Quantize (Phi-3 / Phi-4 fused gate_up [B, 2*K])
+// ============================================================================
+extern "C" __global__ void swiglu_fused_and_q8_1(
+    const float* __restrict__ gate_up,
+    block_q8_1* __restrict__ out_q8,
+    int K
+) {
+    int blk = blockIdx.x;
+    int b = blockIdx.y;
+    int lane = threadIdx.x;
+    int nb = K >> 5;
+    if (blk >= nb) return;
+
+    int col = (blk << 5) + lane;
+    const float* row = gate_up + (size_t)b * (2 * K);
+    float g = row[col];
+    float u = row[K + col];
+    float v = (g / (1.0f + expf(-g))) * u;
 
     float amax = fabsf(v);
     #pragma unroll
@@ -3601,4 +3690,703 @@ extern "C" __global__ void moe_indirect_down_add_q8_0_q8_1(
     }
     total = warp_reduce_sum(total);
     if (lane == 0) X_res[(size_t)b * N + row] += total;
+}
+
+// ============================================================================
+// PART 3: Legacy (Q4_1, Q5_1) + Full I-Quant (IQ4_NL, IQ4_XS, IQ3_XXS, IQ3_S,
+//         IQ2_XXS, IQ2_XS, IQ2_S, IQ1_S, IQ1_M) Fused Q8_1 __dp4a GEMV Kernels
+// ============================================================================
+__device__ __forceinline__ int apply_signs_4(uint32_t g4, uint32_t s4) {
+    int32_t b0 = (int32_t)(g4 & 0xFFu);         b0 = (s4 & 1u) ? -b0 : b0;
+    int32_t b1 = (int32_t)((g4 >> 8) & 0xFFu);  b1 = (s4 & 2u) ? -b1 : b1;
+    int32_t b2 = (int32_t)((g4 >> 16) & 0xFFu); b2 = (s4 & 4u) ? -b2 : b2;
+    int32_t b3 = (int32_t)(g4 >> 24);           b3 = (s4 & 8u) ? -b3 : b3;
+    return (b0 & 0xFF) | ((b1 & 0xFF) << 8) | ((b2 & 0xFF) << 16) | ((b3 & 0xFF) << 24);
+}
+
+__device__ __forceinline__ int pack_iq4nl_4(uint32_t nib4) {
+    int32_t b0 = (int32_t)KVALUES_IQ4NL[nib4 & 0xFu];
+    int32_t b1 = (int32_t)KVALUES_IQ4NL[(nib4 >> 8) & 0xFu];
+    int32_t b2 = (int32_t)KVALUES_IQ4NL[(nib4 >> 16) & 0xFu];
+    int32_t b3 = (int32_t)KVALUES_IQ4NL[(nib4 >> 24) & 0xFu];
+    return (b0 & 0xFF) | ((b1 & 0xFF) << 8) | ((b2 & 0xFF) << 16) | ((b3 & 0xFF) << 24);
+}
+
+extern "C" __global__ void gemv_q4_1_q8_1(
+    const block_q4_1* __restrict__ W,
+    const block_q8_1* __restrict__ X,
+    float* __restrict__ Y,
+    const float* __restrict__ bias,
+    int N,
+    int K,
+    int add_to_y
+) {
+    int warp_id = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int row = (blockIdx.x << 2) + warp_id;
+    int b = blockIdx.y;
+    if (row >= N) return;
+
+    int nb = K >> 5;
+    const block_q4_1* w_row = W + (size_t)row * nb;
+    const block_q8_1* x_vec = X + (size_t)b * nb;
+
+    float acc = 0.0f;
+    for (int i = lane; i < nb; i += 32) {
+        const block_q4_1* wb = &w_row[i];
+        const block_q8_1* xb = &x_vec[i];
+        float wd = __half2float(__ldg(&wb->d));
+        float wm = __half2float(__ldg(&wb->m));
+        float2 xds = __ldg(&xb->ds);
+        const int* x4 = (const int*)xb->qs;
+        int sumi = 0;
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            uint32_t w4 = load_u32_2b(&wb->qs[j * 4]);
+            sumi = __dp4a((int)(w4 & 0x0F0F0F0Fu), __ldg(&x4[j]), sumi);
+            sumi = __dp4a((int)((w4 >> 4) & 0x0F0F0F0Fu), __ldg(&x4[j + 4]), sumi);
+        }
+        acc = fmaf(wd * xds.x, (float)sumi, fmaf(wm, xds.y, acc));
+    }
+    acc = warp_reduce_sum(acc);
+    if (lane == 0) {
+        if (bias) acc += bias[row];
+        size_t idx = (size_t)b * N + row;
+        Y[idx] = add_to_y ? (Y[idx] + acc) : acc;
+    }
+}
+
+extern "C" __global__ void gemv_q5_1_q8_1(
+    const block_q5_1* __restrict__ W,
+    const block_q8_1* __restrict__ X,
+    float* __restrict__ Y,
+    const float* __restrict__ bias,
+    int N,
+    int K,
+    int add_to_y
+) {
+    int warp_id = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int row = (blockIdx.x << 2) + warp_id;
+    int b = blockIdx.y;
+    if (row >= N) return;
+
+    int nb = K >> 5;
+    const block_q5_1* w_row = W + (size_t)row * nb;
+    const block_q8_1* x_vec = X + (size_t)b * nb;
+
+    float acc = 0.0f;
+    for (int i = lane; i < nb; i += 32) {
+        const block_q5_1* wb = &w_row[i];
+        const block_q8_1* xb = &x_vec[i];
+        float wd = __half2float(__ldg(&wb->d));
+        float wm = __half2float(__ldg(&wb->m));
+        float2 xds = __ldg(&xb->ds);
+        uint32_t qh = load_u32_2b(wb->qh);
+        const int* x4 = (const int*)xb->qs;
+        int sumi = 0;
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            int base = j * 4;
+            uint32_t w4 = load_u32_2b(&wb->qs[base]);
+            uint32_t h0 =
+                (((qh >> (base + 0)) & 1u) << 4) |
+                (((qh >> (base + 1)) & 1u) << 12) |
+                (((qh >> (base + 2)) & 1u) << 20) |
+                (((qh >> (base + 3)) & 1u) << 28);
+            uint32_t h1 =
+                (((qh >> (base + 16)) & 1u) << 4) |
+                (((qh >> (base + 17)) & 1u) << 12) |
+                (((qh >> (base + 18)) & 1u) << 20) |
+                (((qh >> (base + 19)) & 1u) << 28);
+            sumi = __dp4a((int)((w4 & 0x0F0F0F0Fu) | h0), __ldg(&x4[j]), sumi);
+            sumi = __dp4a((int)(((w4 >> 4) & 0x0F0F0F0Fu) | h1), __ldg(&x4[j + 4]), sumi);
+        }
+        acc = fmaf(wd * xds.x, (float)sumi, fmaf(wm, xds.y, acc));
+    }
+    acc = warp_reduce_sum(acc);
+    if (lane == 0) {
+        if (bias) acc += bias[row];
+        size_t idx = (size_t)b * N + row;
+        Y[idx] = add_to_y ? (Y[idx] + acc) : acc;
+    }
+}
+
+extern "C" __global__ void gemv_iq4_nl_q8_1(
+    const block_iq4_nl* __restrict__ W,
+    const block_q8_1* __restrict__ X,
+    float* __restrict__ Y,
+    const float* __restrict__ bias,
+    int N,
+    int K,
+    int add_to_y
+) {
+    int warp_id = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int row = (blockIdx.x << 2) + warp_id;
+    int b = blockIdx.y;
+    if (row >= N) return;
+
+    int nb = K >> 5;
+    const block_iq4_nl* w_row = W + (size_t)row * nb;
+    const block_q8_1* x_vec = X + (size_t)b * nb;
+
+    float acc = 0.0f;
+    for (int i = lane; i < nb; i += 32) {
+        const block_iq4_nl* wb = &w_row[i];
+        const block_q8_1* xb = &x_vec[i];
+        float wd = __half2float(__ldg(&wb->d));
+        float xd = __ldg(&xb->ds.x);
+        const int* x4 = (const int*)xb->qs;
+        int sumi = 0;
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            uint32_t w4 = load_u32_2b(&wb->qs[j * 4]);
+            int vlo = pack_iq4nl_4(w4);
+            int vhi = pack_iq4nl_4(w4 >> 4);
+            sumi = __dp4a(vlo, __ldg(&x4[j]), sumi);
+            sumi = __dp4a(vhi, __ldg(&x4[j + 4]), sumi);
+        }
+        acc = fmaf(wd * xd, (float)sumi, acc);
+    }
+    acc = warp_reduce_sum(acc);
+    if (lane == 0) {
+        if (bias) acc += bias[row];
+        size_t idx = (size_t)b * N + row;
+        Y[idx] = add_to_y ? (Y[idx] + acc) : acc;
+    }
+}
+
+extern "C" __global__ void moe_batch_down_add_iq4_nl_q8_1(
+    MoeDownArgs16 args,
+    const block_q8_1* __restrict__ MidQ8,
+    float* __restrict__ X_res,
+    int N,
+    int K
+) {
+    int warp_id = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int row = (blockIdx.x << 2) + warp_id;
+    int b = blockIdx.y;
+    if (row >= N || b >= args.batch_b) return;
+
+    int nb = K >> 5;
+    float total = 0.0f;
+    for (int job = 0; job < args.n_jobs; ++job) {
+        if (args.tok_bi[job] != b) continue;
+        const block_iq4_nl* W = reinterpret_cast<const block_iq4_nl*>(args.down[job]);
+        const block_iq4_nl* w_row = W + (size_t)row * nb;
+        const block_q8_1* x_vec = MidQ8 + (size_t)job * nb;
+        float acc = 0.0f;
+        for (int i = lane; i < nb; i += 32) {
+            const block_iq4_nl* wb = &w_row[i];
+            const block_q8_1* xb = &x_vec[i];
+            float wd = __half2float(__ldg(&wb->d));
+            float xd = __ldg(&xb->ds.x);
+            const int* x4 = (const int*)xb->qs;
+            int sumi = 0;
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                uint32_t w4 = load_u32_2b(&wb->qs[j * 4]);
+                sumi = __dp4a(pack_iq4nl_4(w4), __ldg(&x4[j]), sumi);
+                sumi = __dp4a(pack_iq4nl_4(w4 >> 4), __ldg(&x4[j + 4]), sumi);
+            }
+            acc = fmaf(wd * xd, (float)sumi, acc);
+        }
+        total = fmaf(args.weight[job], acc, total);
+    }
+    total = warp_reduce_sum(total);
+    if (lane == 0) X_res[(size_t)b * N + row] += total;
+}
+
+extern "C" __global__ void moe_indirect_down_add_iq4_nl_q8_1(
+    const MoeIndirectCtrl* __restrict__ ctrl,
+    const block_q8_1* __restrict__ MidQ8,
+    float* __restrict__ X_res,
+    int N,
+    int K
+) {
+    int n_jobs = ctrl->n_jobs;
+    int b = blockIdx.y;
+    if (n_jobs <= 0 || b >= ctrl->batch_b) return;
+    int warp_id = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int row = (blockIdx.x << 2) + warp_id;
+    if (row >= N) return;
+
+    int nb = K >> 5;
+    float total = 0.0f;
+    for (int job = 0; job < n_jobs; ++job) {
+        if (ctrl->tok_bi[job] != b) continue;
+        const block_iq4_nl* W = reinterpret_cast<const block_iq4_nl*>(ctrl->down[job]);
+        const block_iq4_nl* w_row = W + (size_t)row * nb;
+        const block_q8_1* x_vec = MidQ8 + (size_t)job * nb;
+        float acc = 0.0f;
+        for (int i = lane; i < nb; i += 32) {
+            const block_iq4_nl* wb = &w_row[i];
+            const block_q8_1* xb = &x_vec[i];
+            float wd = __half2float(__ldg(&wb->d));
+            float xd = __ldg(&xb->ds.x);
+            const int* x4 = (const int*)xb->qs;
+            int sumi = 0;
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                uint32_t w4 = load_u32_2b(&wb->qs[j * 4]);
+                sumi = __dp4a(pack_iq4nl_4(w4), __ldg(&x4[j]), sumi);
+                sumi = __dp4a(pack_iq4nl_4(w4 >> 4), __ldg(&x4[j + 4]), sumi);
+            }
+            acc = fmaf(wd * xd, (float)sumi, acc);
+        }
+        total = fmaf(ctrl->weight[job], acc, total);
+    }
+    total = warp_reduce_sum(total);
+    if (lane == 0) X_res[(size_t)b * N + row] += total;
+}
+
+extern "C" __global__ void gemv_iq4_xs_q8_1(
+    const block_iq4_xs* __restrict__ W,
+    const block_q8_1* __restrict__ X,
+    float* __restrict__ Y,
+    const float* __restrict__ bias,
+    int N,
+    int K,
+    int add_to_y
+) {
+    int warp_id = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int row = (blockIdx.x << 2) + warp_id;
+    int b = blockIdx.y;
+    if (row >= N) return;
+
+    int nb_k = K >> 8;
+    int nb_8 = K >> 5;
+    int sb = lane & 7;
+    int blk_off = lane >> 3;
+    const block_iq4_xs* w_row = W + (size_t)row * nb_k;
+    const block_q8_1* x_vec = X + (size_t)b * nb_8;
+
+    float acc = 0.0f;
+    for (int i = blk_off; i < nb_k; i += 4) {
+        const block_iq4_xs* wb = &w_row[i];
+        float d = __half2float(__ldg(&wb->d));
+        uint16_t sh = __ldg(&wb->scales_h);
+        uint8_t sl = __ldg(&wb->scales_l[sb >> 1]);
+        int ls = (int)((sl >> (4 * (sb & 1))) & 0xFu) | (int)(((sh >> (2 * sb)) & 3u) << 4);
+        float dl = d * (float)(ls - 32);
+
+        const block_q8_1* xb = &x_vec[i * 8 + sb];
+        float xd = __ldg(&xb->ds.x);
+        const int* x4 = (const int*)xb->qs;
+        const uint8_t* qs = wb->qs + sb * 16;
+        int sumi = 0;
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            uint32_t w4 = load_u32_2b(&qs[j * 4]);
+            sumi = __dp4a(pack_iq4nl_4(w4), __ldg(&x4[j]), sumi);
+            sumi = __dp4a(pack_iq4nl_4(w4 >> 4), __ldg(&x4[j + 4]), sumi);
+        }
+        acc = fmaf(dl * xd, (float)sumi, acc);
+    }
+    acc = warp_reduce_sum(acc);
+    if (lane == 0) {
+        if (bias) acc += bias[row];
+        size_t idx = (size_t)b * N + row;
+        Y[idx] = add_to_y ? (Y[idx] + acc) : acc;
+    }
+}
+
+extern "C" __global__ void gemv_iq2_xxs_q8_1(
+    const block_iq2_xxs* __restrict__ W,
+    const block_q8_1* __restrict__ X,
+    float* __restrict__ Y,
+    const float* __restrict__ bias,
+    int N,
+    int K,
+    int add_to_y
+) {
+    int warp_id = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int row = (blockIdx.x << 2) + warp_id;
+    int b = blockIdx.y;
+    if (row >= N) return;
+
+    int nb_k = K >> 8;
+    int nb_8 = K >> 5;
+    int sb = lane & 7;
+    int blk_off = lane >> 3;
+    const block_iq2_xxs* w_row = W + (size_t)row * nb_k;
+    const block_q8_1* x_vec = X + (size_t)b * nb_8;
+
+    float acc = 0.0f;
+    for (int i = blk_off; i < nb_k; i += 4) {
+        const block_iq2_xxs* wb = &w_row[i];
+        float d = __half2float(__ldg(&wb->d));
+        uint32_t aux0 = load_u32_2b(&wb->qs[4 * sb]);
+        uint32_t aux1 = load_u32_2b(&wb->qs[4 * sb + 2]);
+        float db = d * (0.5f + (float)(aux1 >> 28)) * 0.25f;
+
+        const block_q8_1* xb = &x_vec[i * 8 + sb];
+        float xd = __ldg(&xb->ds.x);
+        const int* x4 = (const int*)xb->qs;
+        int sumi = 0;
+        #pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            uint64_t g64 = IQ2XXS_GRID[(aux0 >> (8 * l)) & 0xFFu];
+            uint32_t sgn = (uint32_t)KSIGNS_IQ2XS[(aux1 >> (7 * l)) & 127u];
+            int glo = apply_signs_4((uint32_t)g64, sgn & 0xFu);
+            int ghi = apply_signs_4((uint32_t)(g64 >> 32), sgn >> 4);
+            sumi = __dp4a(glo, __ldg(&x4[2 * l]), sumi);
+            sumi = __dp4a(ghi, __ldg(&x4[2 * l + 1]), sumi);
+        }
+        acc = fmaf(db * xd, (float)sumi, acc);
+    }
+    acc = warp_reduce_sum(acc);
+    if (lane == 0) {
+        if (bias) acc += bias[row];
+        size_t idx = (size_t)b * N + row;
+        Y[idx] = add_to_y ? (Y[idx] + acc) : acc;
+    }
+}
+
+extern "C" __global__ void gemv_iq2_xs_q8_1(
+    const block_iq2_xs* __restrict__ W,
+    const block_q8_1* __restrict__ X,
+    float* __restrict__ Y,
+    const float* __restrict__ bias,
+    int N,
+    int K,
+    int add_to_y
+) {
+    int warp_id = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int row = (blockIdx.x << 2) + warp_id;
+    int b = blockIdx.y;
+    if (row >= N) return;
+
+    int nb_k = K >> 8;
+    int nb_8 = K >> 5;
+    int sb = lane & 7;
+    int blk_off = lane >> 3;
+    const block_iq2_xs* w_row = W + (size_t)row * nb_k;
+    const block_q8_1* x_vec = X + (size_t)b * nb_8;
+
+    float acc = 0.0f;
+    for (int i = blk_off; i < nb_k; i += 4) {
+        const block_iq2_xs* wb = &w_row[i];
+        float d = __half2float(__ldg(&wb->d));
+        uint8_t scb = __ldg(&wb->scales[sb]);
+        float db0 = d * (0.5f + (float)(scb & 0xFu)) * 0.25f;
+        float db1 = d * (0.5f + (float)(scb >> 4)) * 0.25f;
+
+        const block_q8_1* xb = &x_vec[i * 8 + sb];
+        float xd = __ldg(&xb->ds.x);
+        const int* x4 = (const int*)xb->qs;
+        int sum0 = 0, sum1 = 0;
+        #pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            uint16_t qv = __ldg(&wb->qs[4 * sb + l]);
+            uint64_t g64 = IQ2XS_GRID[qv & 511u];
+            uint32_t sgn = (uint32_t)KSIGNS_IQ2XS[qv >> 9];
+            int d8 = __dp4a(apply_signs_4((uint32_t)g64, sgn & 0xFu), __ldg(&x4[2 * l]), 0);
+            d8 = __dp4a(apply_signs_4((uint32_t)(g64 >> 32), sgn >> 4), __ldg(&x4[2 * l + 1]), d8);
+            if (l < 2) sum0 += d8; else sum1 += d8;
+        }
+        acc = fmaf(xd, fmaf(db0, (float)sum0, db1 * (float)sum1), acc);
+    }
+    acc = warp_reduce_sum(acc);
+    if (lane == 0) {
+        if (bias) acc += bias[row];
+        size_t idx = (size_t)b * N + row;
+        Y[idx] = add_to_y ? (Y[idx] + acc) : acc;
+    }
+}
+
+extern "C" __global__ void gemv_iq2_s_q8_1(
+    const block_iq2_s* __restrict__ W,
+    const block_q8_1* __restrict__ X,
+    float* __restrict__ Y,
+    const float* __restrict__ bias,
+    int N,
+    int K,
+    int add_to_y
+) {
+    int warp_id = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int row = (blockIdx.x << 2) + warp_id;
+    int b = blockIdx.y;
+    if (row >= N) return;
+
+    int nb_k = K >> 8;
+    int nb_8 = K >> 5;
+    int sb = lane & 7;
+    int blk_off = lane >> 3;
+    const block_iq2_s* w_row = W + (size_t)row * nb_k;
+    const block_q8_1* x_vec = X + (size_t)b * nb_8;
+
+    float acc = 0.0f;
+    for (int i = blk_off; i < nb_k; i += 4) {
+        const block_iq2_s* wb = &w_row[i];
+        float d = __half2float(__ldg(&wb->d));
+        uint8_t scb = __ldg(&wb->scales[sb]);
+        uint32_t qhb = (uint32_t)__ldg(&wb->qh[sb]);
+        float db0 = d * (0.5f + (float)(scb & 0xFu)) * 0.25f;
+        float db1 = d * (0.5f + (float)(scb >> 4)) * 0.25f;
+
+        const uint8_t* qs = wb->qs + sb * 4;
+        const uint8_t* signs = wb->qs + 32 + sb * 4;
+        const block_q8_1* xb = &x_vec[i * 8 + sb];
+        float xd = __ldg(&xb->ds.x);
+        const int* x4 = (const int*)xb->qs;
+        int sum0 = 0, sum1 = 0;
+        #pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            uint32_t gidx = (uint32_t)__ldg(&qs[l]) | ((qhb << (8 - 2 * l)) & 0x300u);
+            uint64_t g64 = IQ2S_GRID[gidx];
+            uint32_t sgn = (uint32_t)__ldg(&signs[l]);
+            int d8 = __dp4a(apply_signs_4((uint32_t)g64, sgn & 0xFu), __ldg(&x4[2 * l]), 0);
+            d8 = __dp4a(apply_signs_4((uint32_t)(g64 >> 32), sgn >> 4), __ldg(&x4[2 * l + 1]), d8);
+            if (l < 2) sum0 += d8; else sum1 += d8;
+        }
+        acc = fmaf(xd, fmaf(db0, (float)sum0, db1 * (float)sum1), acc);
+    }
+    acc = warp_reduce_sum(acc);
+    if (lane == 0) {
+        if (bias) acc += bias[row];
+        size_t idx = (size_t)b * N + row;
+        Y[idx] = add_to_y ? (Y[idx] + acc) : acc;
+    }
+}
+
+extern "C" __global__ void gemv_iq3_xxs_q8_1(
+    const block_iq3_xxs* __restrict__ W,
+    const block_q8_1* __restrict__ X,
+    float* __restrict__ Y,
+    const float* __restrict__ bias,
+    int N,
+    int K,
+    int add_to_y
+) {
+    int warp_id = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int row = (blockIdx.x << 2) + warp_id;
+    int b = blockIdx.y;
+    if (row >= N) return;
+
+    int nb_k = K >> 8;
+    int nb_8 = K >> 5;
+    int sb = lane & 7;
+    int blk_off = lane >> 3;
+    const block_iq3_xxs* w_row = W + (size_t)row * nb_k;
+    const block_q8_1* x_vec = X + (size_t)b * nb_8;
+
+    float acc = 0.0f;
+    for (int i = blk_off; i < nb_k; i += 4) {
+        const block_iq3_xxs* wb = &w_row[i];
+        float d = __half2float(__ldg(&wb->d));
+        uint32_t aux = load_u32_2b(&wb->qs[64 + sb * 4]);
+        float db = d * (0.5f + (float)(aux >> 28)) * 0.5f;
+        const uint8_t* qs = wb->qs + sb * 8;
+
+        const block_q8_1* xb = &x_vec[i * 8 + sb];
+        float xd = __ldg(&xb->ds.x);
+        const int* x4 = (const int*)xb->qs;
+        int sumi = 0;
+        #pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            uint32_t sgn = (uint32_t)KSIGNS_IQ2XS[(aux >> (7 * l)) & 127u];
+            uint32_t g1 = IQ3XXS_GRID[__ldg(&qs[2 * l])];
+            uint32_t g2 = IQ3XXS_GRID[__ldg(&qs[2 * l + 1])];
+            sumi = __dp4a(apply_signs_4(g1, sgn & 0xFu), __ldg(&x4[2 * l]), sumi);
+            sumi = __dp4a(apply_signs_4(g2, sgn >> 4), __ldg(&x4[2 * l + 1]), sumi);
+        }
+        acc = fmaf(db * xd, (float)sumi, acc);
+    }
+    acc = warp_reduce_sum(acc);
+    if (lane == 0) {
+        if (bias) acc += bias[row];
+        size_t idx = (size_t)b * N + row;
+        Y[idx] = add_to_y ? (Y[idx] + acc) : acc;
+    }
+}
+
+extern "C" __global__ void gemv_iq3_s_q8_1(
+    const block_iq3_s* __restrict__ W,
+    const block_q8_1* __restrict__ X,
+    float* __restrict__ Y,
+    const float* __restrict__ bias,
+    int N,
+    int K,
+    int add_to_y
+) {
+    int warp_id = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int row = (blockIdx.x << 2) + warp_id;
+    int b = blockIdx.y;
+    if (row >= N) return;
+
+    int nb_k = K >> 8;
+    int nb_8 = K >> 5;
+    int sb = lane & 7;
+    int blk_off = lane >> 3;
+    const block_iq3_s* w_row = W + (size_t)row * nb_k;
+    const block_q8_1* x_vec = X + (size_t)b * nb_8;
+
+    float acc = 0.0f;
+    for (int i = blk_off; i < nb_k; i += 4) {
+        const block_iq3_s* wb = &w_row[i];
+        float d = __half2float(__ldg(&wb->d));
+        uint8_t scb = __ldg(&wb->scales[sb >> 1]);
+        uint32_t sc_nib = (sb & 1) ? (uint32_t)(scb >> 4) : (uint32_t)(scb & 0xFu);
+        float db = d * (float)(1u + 2u * sc_nib);
+
+        const uint8_t* qs = wb->qs + sb * 8;
+        uint32_t qhb = (uint32_t)__ldg(&wb->qh[sb]);
+        const uint8_t* signs = wb->signs + sb * 4;
+        const block_q8_1* xb = &x_vec[i * 8 + sb];
+        float xd = __ldg(&xb->ds.x);
+        const int* x4 = (const int*)xb->qs;
+        int sumi = 0;
+        #pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            uint32_t i1 = (uint32_t)__ldg(&qs[2 * l]) | ((qhb << (8 - 2 * l)) & 256u);
+            uint32_t i2 = (uint32_t)__ldg(&qs[2 * l + 1]) | ((qhb << (7 - 2 * l)) & 256u);
+            uint32_t sgn = (uint32_t)__ldg(&signs[l]);
+            sumi = __dp4a(apply_signs_4(IQ3S_GRID[i1], sgn & 0xFu), __ldg(&x4[2 * l]), sumi);
+            sumi = __dp4a(apply_signs_4(IQ3S_GRID[i2], sgn >> 4), __ldg(&x4[2 * l + 1]), sumi);
+        }
+        acc = fmaf(db * xd, (float)sumi, acc);
+    }
+    acc = warp_reduce_sum(acc);
+    if (lane == 0) {
+        if (bias) acc += bias[row];
+        size_t idx = (size_t)b * N + row;
+        Y[idx] = add_to_y ? (Y[idx] + acc) : acc;
+    }
+}
+
+extern "C" __global__ void gemv_iq1_s_q8_1(
+    const block_iq1_s* __restrict__ W,
+    const block_q8_1* __restrict__ X,
+    float* __restrict__ Y,
+    const float* __restrict__ bias,
+    int N,
+    int K,
+    int add_to_y
+) {
+    int warp_id = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int row = (blockIdx.x << 2) + warp_id;
+    int b = blockIdx.y;
+    if (row >= N) return;
+
+    int nb_k = K >> 8;
+    int nb_8 = K >> 5;
+    int sb = lane & 7;
+    int blk_off = lane >> 3;
+    const block_iq1_s* w_row = W + (size_t)row * nb_k;
+    const block_q8_1* x_vec = X + (size_t)b * nb_8;
+
+    float acc = 0.0f;
+    for (int i = blk_off; i < nb_k; i += 4) {
+        const block_iq1_s* wb = &w_row[i];
+        float d = __half2float(__ldg(&wb->d));
+        uint16_t qhv = __ldg(&wb->qh[sb]);
+        float dl = d * (float)(2u * (((uint32_t)qhv >> 12) & 7u) + 1u);
+        float delta = (qhv & 0x8000u) ? -IQ1S_DELTA : IQ1S_DELTA;
+
+        const uint8_t* qs = wb->qs + sb * 4;
+        const block_q8_1* xb = &x_vec[i * 8 + sb];
+        float2 xds = __ldg(&xb->ds);
+        const int* x4 = (const int*)xb->qs;
+        int sumi = 0;
+        #pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            uint32_t gidx = (uint32_t)__ldg(&qs[l]) | ((((uint32_t)qhv >> (3 * l)) & 7u) << 8);
+            uint64_t g64 = IQ1S_GRID[gidx];
+            sumi = __dp4a((int)(uint32_t)g64, __ldg(&x4[2 * l]), sumi);
+            sumi = __dp4a((int)(uint32_t)(g64 >> 32), __ldg(&x4[2 * l + 1]), sumi);
+        }
+        acc = fmaf(dl, fmaf(xds.x, (float)sumi, delta * xds.y), acc);
+    }
+    acc = warp_reduce_sum(acc);
+    if (lane == 0) {
+        if (bias) acc += bias[row];
+        size_t idx = (size_t)b * N + row;
+        Y[idx] = add_to_y ? (Y[idx] + acc) : acc;
+    }
+}
+
+extern "C" __global__ void gemv_iq1_m_q8_1(
+    const block_iq1_m* __restrict__ W,
+    const block_q8_1* __restrict__ X,
+    float* __restrict__ Y,
+    const float* __restrict__ bias,
+    int N,
+    int K,
+    int add_to_y
+) {
+    int warp_id = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int row = (blockIdx.x << 2) + warp_id;
+    int b = blockIdx.y;
+    if (row >= N) return;
+
+    int nb_k = K >> 8;
+    int nb_8 = K >> 5;
+    int sb = lane & 7;
+    int blk_off = lane >> 3;
+    const block_iq1_m* w_row = W + (size_t)row * nb_k;
+    const block_q8_1* x_vec = X + (size_t)b * nb_8;
+
+    float acc = 0.0f;
+    for (int i = blk_off; i < nb_k; i += 4) {
+        const block_iq1_m* wb = &w_row[i];
+        uint16_t sc0 = load_u16_unaligned(wb->scales + 0);
+        uint16_t sc1 = load_u16_unaligned(wb->scales + 2);
+        uint16_t sc2 = load_u16_unaligned(wb->scales + 4);
+        uint16_t sc3 = load_u16_unaligned(wb->scales + 6);
+        uint16_t d_bits = (uint16_t)((sc0 >> 12) | ((sc1 >> 8) & 0x00F0u) | ((sc2 >> 4) & 0x0F00u) | (sc3 & 0xF000u));
+        float d = __half2float((__half)d_bits);
+
+        uint16_t scp = load_u16_unaligned(wb->scales + (sb >> 1) * 2);
+        int sh = 6 * (sb & 1);
+        float dl1 = d * (float)(2u * (((uint32_t)scp >> sh) & 7u) + 1u);
+        float dl2 = d * (float)(2u * (((uint32_t)scp >> (sh + 3)) & 7u) + 1u);
+
+        const uint8_t* qs = wb->qs + sb * 4;
+        uint32_t qh0 = (uint32_t)__ldg(&wb->qh[sb * 2]);
+        uint32_t qh1 = (uint32_t)__ldg(&wb->qh[sb * 2 + 1]);
+        uint32_t idx[4] = {
+            (uint32_t)__ldg(&qs[0]) | ((qh0 << 8) & 0x700u),
+            (uint32_t)__ldg(&qs[1]) | ((qh0 << 4) & 0x700u),
+            (uint32_t)__ldg(&qs[2]) | ((qh1 << 8) & 0x700u),
+            (uint32_t)__ldg(&qs[3]) | ((qh1 << 4) & 0x700u),
+        };
+        float delta[4] = {
+            (qh0 & 0x08u) ? -IQ1M_DELTA : IQ1M_DELTA,
+            (qh0 & 0x80u) ? -IQ1M_DELTA : IQ1M_DELTA,
+            (qh1 & 0x08u) ? -IQ1M_DELTA : IQ1M_DELTA,
+            (qh1 & 0x80u) ? -IQ1M_DELTA : IQ1M_DELTA,
+        };
+
+        const block_q8_1* xb = &x_vec[i * 8 + sb];
+        float xd = __ldg(&xb->ds.x);
+        const int* x4 = (const int*)xb->qs;
+        #pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            uint64_t g64 = IQ1S_GRID[idx[l]];
+            int xlo = __ldg(&x4[2 * l]);
+            int xhi = __ldg(&x4[2 * l + 1]);
+            int gx = __dp4a((int)(uint32_t)g64, xlo, __dp4a((int)(uint32_t)(g64 >> 32), xhi, 0));
+            int sx = __dp4a(0x01010101, xlo, __dp4a(0x01010101, xhi, 0));
+            float dl = (l < 2) ? dl1 : dl2;
+            acc = fmaf(dl * xd, fmaf(delta[l], (float)sx, (float)gx), acc);
+        }
+    }
+    acc = warp_reduce_sum(acc);
+    if (lane == 0) {
+        if (bias) acc += bias[row];
+        size_t idx = (size_t)b * N + row;
+        Y[idx] = add_to_y ? (Y[idx] + acc) : acc;
+    }
 }

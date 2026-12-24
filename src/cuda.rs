@@ -39,7 +39,11 @@ unsafe fn open_cuda_driver() -> Result<*mut c_void, String> {
 #[cfg(unix)]
 unsafe fn open_cuda_driver() -> Result<*mut c_void, String> {
     const RTLD_NOW: c_int = 2;
-    for name in [b"libcuda.so.1\0".as_slice(), b"libcuda.so\0".as_slice()] {
+    for name in [
+        b"libcuda.so.1\0".as_slice(),
+        b"/usr/lib/wsl/lib/libcuda.so.1\0".as_slice(),
+        b"libcuda.so\0".as_slice(),
+    ] {
         let lib = unsafe { dlopen(name.as_ptr() as *const c_char, RTLD_NOW) };
         if !lib.is_null() {
             return Ok(lib);

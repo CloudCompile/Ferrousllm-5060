@@ -3,9 +3,13 @@ use std::ffi::c_void;
 use crate::cuda::{CuDevicePtr, CuFunction, CuModule, CuStream, CudaContext};
 use crate::quant::GgmlType;
 
+#[cfg(not(ferrous_no_cuda))]
 const PTX_QUANT_GEMV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/quant_gemv.ptx"));
+#[cfg(not(ferrous_no_cuda))]
 const PTX_OPS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/ops.ptx"));
+#[cfg(not(ferrous_no_cuda))]
 const PTX_ATTENTION: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/attention.ptx"));
+#[cfg(not(ferrous_no_cuda))]
 const PTX_QWEN4: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/qwen4.ptx"));
 const PTX_NEMOCHONK: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/nemochonk.ptx"));
 const PTX_VISION: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vision.ptx"));
@@ -28,6 +32,15 @@ pub struct NemoMoeDownArgs16 {
     pub n_jobs: i32,
     pub batch_b: i32,
 }
+
+#[cfg(ferrous_no_cuda)]
+const PTX_QUANT_GEMV: &[u8] = &[];
+#[cfg(ferrous_no_cuda)]
+const PTX_OPS: &[u8] = &[];
+#[cfg(ferrous_no_cuda)]
+const PTX_ATTENTION: &[u8] = &[];
+#[cfg(ferrous_no_cuda)]
+const PTX_QWEN4: &[u8] = &[];
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -73,6 +86,8 @@ pub struct GpuKernels {
     pub fn_rms_norm_q8_1: CuFunction,
     pub fn_swiglu_q8_1: CuFunction,
     pub fn_swiglu_q8_1_indirect: CuFunction,
+    pub fn_geglu_q8_1: CuFunction,
+    pub fn_swiglu_fused_q8_1: CuFunction,
     pub fn_embed_q4_k: CuFunction,
     pub fn_embed_q6_k: CuFunction,
     pub fn_embed_q8_0: CuFunction,
@@ -98,6 +113,7 @@ pub struct GpuKernels {
     pub fn_moe_down_q5_k: CuFunction,
     pub fn_moe_down_q6_k: CuFunction,
     pub fn_moe_down_q8_0: CuFunction,
+    pub fn_moe_down_iq4_nl: CuFunction,
     pub fn_moe_ind_gu_q2_k: CuFunction,
     pub fn_moe_ind_gu_q4_k: CuFunction,
     pub fn_moe_ind_gu_q5_k: CuFunction,
@@ -109,8 +125,11 @@ pub struct GpuKernels {
     pub fn_moe_ind_down_q5_k: CuFunction,
     pub fn_moe_ind_down_q6_k: CuFunction,
     pub fn_moe_ind_down_q8_0: CuFunction,
+    pub fn_moe_ind_down_iq4_nl: CuFunction,
     pub fn_gemv_q4_0: CuFunction,
+    pub fn_gemv_q4_1: CuFunction,
     pub fn_gemv_q5_0: CuFunction,
+    pub fn_gemv_q5_1: CuFunction,
     pub fn_gemv_q8_0: CuFunction,
     pub fn_gemv_q8_0_b1: CuFunction,
     pub fn_gemv_mxfp4: CuFunction,
@@ -124,6 +143,15 @@ pub struct GpuKernels {
     pub fn_gemv_q5_k_b1: CuFunction,
     pub fn_gemv_q6_k: CuFunction,
     pub fn_gemv_q6_k_b1: CuFunction,
+    pub fn_gemv_iq4_nl: CuFunction,
+    pub fn_gemv_iq4_xs: CuFunction,
+    pub fn_gemv_iq3_xxs: CuFunction,
+    pub fn_gemv_iq3_s: CuFunction,
+    pub fn_gemv_iq2_xxs: CuFunction,
+    pub fn_gemv_iq2_xs: CuFunction,
+    pub fn_gemv_iq2_s: CuFunction,
+    pub fn_gemv_iq1_s: CuFunction,
+    pub fn_gemv_iq1_m: CuFunction,
     pub fn_gemv_f32: CuFunction,
     pub fn_gemv_f16: CuFunction,
     pub fn_gemv_bf16: CuFunction,
@@ -137,6 +165,11 @@ pub struct GpuKernels {
     pub fn_vec_add: CuFunction,
     pub fn_vec_axpy: CuFunction,
     pub fn_vec_zero: CuFunction,
+    pub fn_vec_scale: CuFunction,
+    pub fn_geglu: CuFunction,
+    pub fn_logit_softcap: CuFunction,
+    pub fn_split_qkv_fused: CuFunction,
+    pub fn_swiglu_fused: CuFunction,
     pub fn_lfm2_shortconv: CuFunction,
     pub fn_argmax: CuFunction,
     pub fn_p0_keepalive: CuFunction,
@@ -148,6 +181,13 @@ pub struct GpuKernels {
     pub fn_kv_update_f16: CuFunction,
     pub fn_gqa_attn_f16: CuFunction,
     pub fn_gqa_attn_prefill: CuFunction,
+    pub fn_mla_extract_kv_cmpr: CuFunction,
+    pub fn_mla_split_q_rope: CuFunction,
+    pub fn_mla_k_cache_absorbed: CuFunction,
+    pub fn_mla_k_cache_unabsorbed: CuFunction,
+    pub fn_mla_concat_q_absorbed: CuFunction,
+    pub fn_mla_attn_f16: CuFunction,
+    pub fn_mla_permute_hbd_bhd: CuFunction,
 
     pub fn_q4_hc_init: CuFunction,
     pub fn_q4_hc_pre_norm: CuFunction,
@@ -194,6 +234,8 @@ pub struct GpuKernels {
     pub fn_vis_rope_2d: CuFunction,
     pub fn_vis_attn_full: CuFunction,
     pub fn_vis_gelu: CuFunction,
+    pub fn_q35_ssm_norm_gate: CuFunction,
+    pub fn_q35_pack_ba: CuFunction,
 }
 
 unsafe impl Send for GpuKernels {}
@@ -220,6 +262,8 @@ impl GpuKernels {
             fn_rms_norm_q8_1: ctx.get_fn(mod_gemv, "rms_norm_and_q8_1")?,
             fn_swiglu_q8_1: ctx.get_fn(mod_gemv, "swiglu_and_q8_1")?,
             fn_swiglu_q8_1_indirect: ctx.get_fn(mod_gemv, "swiglu_and_q8_1_indirect")?,
+            fn_geglu_q8_1: ctx.get_fn(mod_gemv, "geglu_and_q8_1")?,
+            fn_swiglu_fused_q8_1: ctx.get_fn(mod_gemv, "swiglu_fused_and_q8_1")?,
             fn_embed_q4_k: ctx.get_fn(mod_gemv, "embed_lookup_q4_K")?,
             fn_embed_q6_k: ctx.get_fn(mod_gemv, "embed_lookup_q6_K")?,
             fn_embed_q8_0: ctx.get_fn(mod_gemv, "embed_lookup_q8_0")?,
@@ -245,6 +289,7 @@ impl GpuKernels {
             fn_moe_down_q5_k: ctx.get_fn(mod_gemv, "moe_batch_down_add_q5_K_q8_1")?,
             fn_moe_down_q6_k: ctx.get_fn(mod_gemv, "moe_batch_down_add_q6_K_q8_1")?,
             fn_moe_down_q8_0: ctx.get_fn(mod_gemv, "moe_batch_down_add_q8_0_q8_1")?,
+            fn_moe_down_iq4_nl: ctx.get_fn(mod_gemv, "moe_batch_down_add_iq4_nl_q8_1")?,
             fn_moe_ind_gu_q2_k: ctx.get_fn(mod_gemv, "moe_indirect_gate_up_q2_K_q8_1")?,
             fn_moe_ind_gu_q4_k: ctx.get_fn(mod_gemv, "moe_indirect_gate_up_q4_K_q8_1")?,
             fn_moe_ind_gu_q5_k: ctx.get_fn(mod_gemv, "moe_indirect_gate_up_q5_K_q8_1")?,
@@ -256,8 +301,11 @@ impl GpuKernels {
             fn_moe_ind_down_q5_k: ctx.get_fn(mod_gemv, "moe_indirect_down_add_q5_K_q8_1")?,
             fn_moe_ind_down_q6_k: ctx.get_fn(mod_gemv, "moe_indirect_down_add_q6_K_q8_1")?,
             fn_moe_ind_down_q8_0: ctx.get_fn(mod_gemv, "moe_indirect_down_add_q8_0_q8_1")?,
+            fn_moe_ind_down_iq4_nl: ctx.get_fn(mod_gemv, "moe_indirect_down_add_iq4_nl_q8_1")?,
             fn_gemv_q4_0: ctx.get_fn(mod_gemv, "gemv_q4_0_q8_1")?,
+            fn_gemv_q4_1: ctx.get_fn(mod_gemv, "gemv_q4_1_q8_1")?,
             fn_gemv_q5_0: ctx.get_fn(mod_gemv, "gemv_q5_0_q8_1")?,
+            fn_gemv_q5_1: ctx.get_fn(mod_gemv, "gemv_q5_1_q8_1")?,
             fn_gemv_q8_0: ctx.get_fn(mod_gemv, "gemv_q8_0_q8_1")?,
             fn_gemv_q8_0_b1: ctx.get_fn(mod_gemv, "gemv_q8_0_b1_q8_1")?,
             fn_gemv_mxfp4: ctx.get_fn(mod_gemv, "gemv_mxfp4_f32")?,
@@ -271,6 +319,15 @@ impl GpuKernels {
             fn_gemv_q5_k_b1: ctx.get_fn(mod_gemv, "gemv_q5_K_b1_q8_1")?,
             fn_gemv_q6_k: ctx.get_fn(mod_gemv, "gemv_q6_K_q8_1")?,
             fn_gemv_q6_k_b1: ctx.get_fn(mod_gemv, "gemv_q6_K_b1_q8_1")?,
+            fn_gemv_iq4_nl: ctx.get_fn(mod_gemv, "gemv_iq4_nl_q8_1")?,
+            fn_gemv_iq4_xs: ctx.get_fn(mod_gemv, "gemv_iq4_xs_q8_1")?,
+            fn_gemv_iq3_xxs: ctx.get_fn(mod_gemv, "gemv_iq3_xxs_q8_1")?,
+            fn_gemv_iq3_s: ctx.get_fn(mod_gemv, "gemv_iq3_s_q8_1")?,
+            fn_gemv_iq2_xxs: ctx.get_fn(mod_gemv, "gemv_iq2_xxs_q8_1")?,
+            fn_gemv_iq2_xs: ctx.get_fn(mod_gemv, "gemv_iq2_xs_q8_1")?,
+            fn_gemv_iq2_s: ctx.get_fn(mod_gemv, "gemv_iq2_s_q8_1")?,
+            fn_gemv_iq1_s: ctx.get_fn(mod_gemv, "gemv_iq1_s_q8_1")?,
+            fn_gemv_iq1_m: ctx.get_fn(mod_gemv, "gemv_iq1_m_q8_1")?,
             fn_gemv_f32: ctx.get_fn(mod_gemv, "gemv_f32")?,
             fn_gemv_f16: ctx.get_fn(mod_gemv, "gemv_f16")?,
             fn_gemv_bf16: ctx.get_fn(mod_gemv, "gemv_bf16")?,
@@ -284,6 +341,11 @@ impl GpuKernels {
             fn_vec_add: ctx.get_fn(mod_ops, "vec_add_inplace")?,
             fn_vec_axpy: ctx.get_fn(mod_ops, "vec_axpy_inplace")?,
             fn_vec_zero: ctx.get_fn(mod_ops, "vec_zero")?,
+            fn_vec_scale: ctx.get_fn(mod_ops, "vec_scale_inplace")?,
+            fn_geglu: ctx.get_fn(mod_ops, "geglu_inplace")?,
+            fn_logit_softcap: ctx.get_fn(mod_ops, "logit_softcap_inplace")?,
+            fn_split_qkv_fused: ctx.get_fn(mod_ops, "split_qkv_fused")?,
+            fn_swiglu_fused: ctx.get_fn(mod_ops, "swiglu_fused_inplace")?,
             fn_lfm2_shortconv: ctx.get_fn(mod_ops, "lfm2_shortconv_step")?,
             fn_argmax: ctx.get_fn(mod_ops, "argmax_f32")?,
             fn_p0_keepalive: ctx.get_fn(mod_ops, "gpu_p0_keepalive")?,
@@ -295,6 +357,13 @@ impl GpuKernels {
             fn_kv_update_f16: ctx.get_fn(mod_attn, "kv_cache_update_f16")?,
             fn_gqa_attn_f16: ctx.get_fn(mod_attn, "gqa_attention_f16")?,
             fn_gqa_attn_prefill: ctx.get_fn(mod_attn, "gqa_attention_prefill")?,
+            fn_mla_extract_kv_cmpr: ctx.get_fn(mod_attn, "mla_extract_kv_cmpr_f32")?,
+            fn_mla_split_q_rope: ctx.get_fn(mod_attn, "mla_split_q_and_rope_f32")?,
+            fn_mla_k_cache_absorbed: ctx.get_fn(mod_attn, "mla_k_pe_rope_and_cache_absorbed_f16")?,
+            fn_mla_k_cache_unabsorbed: ctx.get_fn(mod_attn, "mla_k_pe_rope_and_cache_unabsorbed_f16")?,
+            fn_mla_concat_q_absorbed: ctx.get_fn(mod_attn, "mla_concat_q_absorbed_f32")?,
+            fn_mla_attn_f16: ctx.get_fn(mod_attn, "mla_attention_f16")?,
+            fn_mla_permute_hbd_bhd: ctx.get_fn(mod_attn, "mla_permute_hbd_to_bhd_f32")?,
 
             fn_q4_hc_init: ctx.get_fn(mod_qwen4, "qwen4_hc_init_repeat")?,
             fn_q4_hc_pre_norm: ctx.get_fn(mod_qwen4, "qwen4_hc_pre_norm_q8_1")?,
@@ -341,6 +410,8 @@ impl GpuKernels {
             fn_vis_rope_2d: ctx.get_fn(mod_vision, "vision_rope_2d")?,
             fn_vis_attn_full: ctx.get_fn(mod_vision, "vision_attn_full")?,
             fn_vis_gelu: ctx.get_fn(mod_vision, "vision_gelu_inplace")?,
+            fn_q35_ssm_norm_gate: ctx.get_fn(mod_qwen4, "qwen35_ssm_norm_gate_q8_1")?,
+            fn_q35_pack_ba: ctx.get_fn(mod_qwen4, "qwen35_pack_ba")?,
 
             _mod_gemv: mod_gemv,
             _mod_ops: mod_ops,
@@ -360,6 +431,9 @@ impl GpuKernels {
         batch: i32,
         stream: CuStream,
     ) -> Result<(), String> {
+        if k < 32 || (k & 31) != 0 || batch <= 0 {
+            return Err(format!("quantize_q8_1 invalid dims: k={k} (must be multiple of 32 >= 32), batch={batch}"));
+        }
         let mut p_x = x_f32;
         let mut p_y = y_q8_1;
         let mut p_k = k;
@@ -417,6 +491,9 @@ impl GpuKernels {
         batch: i32,
         stream: CuStream,
     ) -> Result<(), String> {
+        if k < 32 || (k & 31) != 0 || batch <= 0 {
+            return Err(format!("swiglu_and_q8_1 invalid dims: k={k}, batch={batch}"));
+        }
         let mut p_g = gate;
         let mut p_u = up;
         let mut p_o = out_q8;
@@ -428,6 +505,55 @@ impl GpuKernels {
             &mut p_k as *mut _ as *mut c_void,
         ];
         ctx.launch(self.fn_swiglu_q8_1, ((k / 32) as u32, batch as u32, 1), (32, 1, 1), 0, stream, &mut args)
+    }
+
+    pub fn geglu_and_q8_1(
+        &self,
+        ctx: &CudaContext,
+        gate: CuDevicePtr,
+        up: CuDevicePtr,
+        out_q8: CuDevicePtr,
+        k: i32,
+        batch: i32,
+        stream: CuStream,
+    ) -> Result<(), String> {
+        if k < 32 || (k & 31) != 0 || batch <= 0 {
+            return Err(format!("geglu_and_q8_1 invalid dims: k={k}, batch={batch}"));
+        }
+        let mut p_g = gate;
+        let mut p_u = up;
+        let mut p_o = out_q8;
+        let mut p_k = k;
+        let mut args: [*mut c_void; 4] = [
+            &mut p_g as *mut _ as *mut c_void,
+            &mut p_u as *mut _ as *mut c_void,
+            &mut p_o as *mut _ as *mut c_void,
+            &mut p_k as *mut _ as *mut c_void,
+        ];
+        ctx.launch(self.fn_geglu_q8_1, ((k / 32) as u32, batch as u32, 1), (32, 1, 1), 0, stream, &mut args)
+    }
+
+    pub fn swiglu_fused_and_q8_1(
+        &self,
+        ctx: &CudaContext,
+        gate_up: CuDevicePtr,
+        out_q8: CuDevicePtr,
+        k: i32,
+        batch: i32,
+        stream: CuStream,
+    ) -> Result<(), String> {
+        if k < 32 || (k & 31) != 0 || batch <= 0 {
+            return Err(format!("swiglu_fused_and_q8_1 invalid dims: k={k}, batch={batch}"));
+        }
+        let mut p_gu = gate_up;
+        let mut p_o = out_q8;
+        let mut p_k = k;
+        let mut args: [*mut c_void; 3] = [
+            &mut p_gu as *mut _ as *mut c_void,
+            &mut p_o as *mut _ as *mut c_void,
+            &mut p_k as *mut _ as *mut c_void,
+        ];
+        ctx.launch(self.fn_swiglu_fused_q8_1, ((k / 32) as u32, batch as u32, 1), (32, 1, 1), 0, stream, &mut args)
     }
 
     pub fn embed_lookup(
@@ -709,6 +835,9 @@ impl GpuKernels {
         max_jobs: u32,
         stream: CuStream,
     ) -> Result<(), String> {
+        if k < 32 || (k & 31) != 0 || max_jobs == 0 {
+            return Err(format!("swiglu_and_q8_1_indirect invalid dims: k={k}, max_jobs={max_jobs}"));
+        }
         let mut p_c = ctrl_dev_ptr;
         let mut p_g = gate;
         let mut p_u = up;
@@ -744,6 +873,7 @@ impl GpuKernels {
             GgmlType::Q5K => self.fn_moe_ind_down_q5_k,
             GgmlType::Q6K => self.fn_moe_ind_down_q6_k,
             GgmlType::Q8_0 => self.fn_moe_ind_down_q8_0,
+            GgmlType::IQ4_NL => self.fn_moe_ind_down_iq4_nl,
             _ => return Ok(false),
         };
         let mut p_c = ctrl_dev_ptr;
@@ -888,6 +1018,7 @@ impl GpuKernels {
             GgmlType::Q5K => self.fn_moe_down_q5_k,
             GgmlType::Q6K => self.fn_moe_down_q6_k,
             GgmlType::Q8_0 => self.fn_moe_down_q8_0,
+            GgmlType::IQ4_NL => self.fn_moe_down_iq4_nl,
             _ => return Ok(false),
         };
         let mut p_m = mid_q8;
@@ -931,13 +1062,24 @@ impl GpuKernels {
     ) -> Result<(), String> {
         let (func, x_ptr) = match ty {
             GgmlType::Q4_0 => (self.fn_gemv_q4_0, x_q8_1_ptr),
+            GgmlType::Q4_1 => (self.fn_gemv_q4_1, x_q8_1_ptr),
             GgmlType::Q5_0 => (self.fn_gemv_q5_0, x_q8_1_ptr),
+            GgmlType::Q5_1 => (self.fn_gemv_q5_1, x_q8_1_ptr),
             GgmlType::Q8_0 => (self.fn_gemv_q8_0, x_q8_1_ptr),
             GgmlType::Q2K => (self.fn_gemv_q2_k, x_q8_1_ptr),
             GgmlType::Q3K => (self.fn_gemv_q3_k, x_q8_1_ptr),
             GgmlType::Q4K => (self.fn_gemv_q4_k, x_q8_1_ptr),
             GgmlType::Q5K => (self.fn_gemv_q5_k, x_q8_1_ptr),
             GgmlType::Q6K => (self.fn_gemv_q6_k, x_q8_1_ptr),
+            GgmlType::IQ4_NL => (self.fn_gemv_iq4_nl, x_q8_1_ptr),
+            GgmlType::IQ4_XS => (self.fn_gemv_iq4_xs, x_q8_1_ptr),
+            GgmlType::IQ3_XXS => (self.fn_gemv_iq3_xxs, x_q8_1_ptr),
+            GgmlType::IQ3_S => (self.fn_gemv_iq3_s, x_q8_1_ptr),
+            GgmlType::IQ2_XXS => (self.fn_gemv_iq2_xxs, x_q8_1_ptr),
+            GgmlType::IQ2_XS => (self.fn_gemv_iq2_xs, x_q8_1_ptr),
+            GgmlType::IQ2_S => (self.fn_gemv_iq2_s, x_q8_1_ptr),
+            GgmlType::IQ1_S => (self.fn_gemv_iq1_s, x_q8_1_ptr),
+            GgmlType::IQ1_M => (self.fn_gemv_iq1_m, x_q8_1_ptr),
             GgmlType::MXFP4 => (self.fn_gemv_mxfp4, x_f32_ptr),
             GgmlType::F32 => (self.fn_gemv_f32, x_f32_ptr),
             GgmlType::F16 => (self.fn_gemv_f16, x_f32_ptr),
@@ -1086,8 +1228,14 @@ impl GpuKernels {
         mode: i32,
         stream: CuStream,
     ) -> Result<(), String> {
+        if head_dim <= 0 || head_dim > 256 || n_q_heads <= 0 || n_kv_heads <= 0 || batch <= 0 {
+            return Err(format!(
+                "rope unsupported dims: head_dim={head_dim} (max 256), n_q={n_q_heads}, n_kv={n_kv_heads}, batch={batch}"
+            ));
+        }
         let mut p_q = q;
         let mut p_k = k;
+        let mut p_rf: CuDevicePtr = 0;
         let mut p_nq = n_q_heads;
         let mut p_nkv = n_kv_heads;
         let mut p_hd = head_dim;
@@ -1101,9 +1249,10 @@ impl GpuKernels {
         let mut p_bs = yarn_beta_slow;
         let mut p_oc = orig_ctx;
         let mut p_m = mode;
-        let mut args: [*mut c_void; 15] = [
+        let mut args: [*mut c_void; 16] = [
             &mut p_q as *mut _ as *mut c_void,
             &mut p_k as *mut _ as *mut c_void,
+            &mut p_rf as *mut _ as *mut c_void,
             &mut p_nq as *mut _ as *mut c_void,
             &mut p_nkv as *mut _ as *mut c_void,
             &mut p_hd as *mut _ as *mut c_void,
@@ -1264,6 +1413,117 @@ impl GpuKernels {
         )
     }
 
+    pub fn vec_scale(
+        &self,
+        ctx: &CudaContext,
+        dst: CuDevicePtr,
+        scale: f32,
+        n: i32,
+        stream: CuStream,
+    ) -> Result<(), String> {
+        let mut p_d = dst;
+        let mut p_s = scale;
+        let mut p_n = n;
+        let mut args: [*mut c_void; 3] = [
+            &mut p_d as *mut _ as *mut c_void,
+            &mut p_s as *mut _ as *mut c_void,
+            &mut p_n as *mut _ as *mut c_void,
+        ];
+        ctx.launch(self.fn_vec_scale, (((n + 255) / 256) as u32, 1, 1), (256, 1, 1), 0, stream, &mut args)
+    }
+
+    pub fn geglu(
+        &self,
+        ctx: &CudaContext,
+        gate: CuDevicePtr,
+        up: CuDevicePtr,
+        total_elems: i32,
+        stream: CuStream,
+    ) -> Result<(), String> {
+        let mut p_g = gate;
+        let mut p_u = up;
+        let mut p_n = total_elems;
+        let mut args: [*mut c_void; 3] = [
+            &mut p_g as *mut _ as *mut c_void,
+            &mut p_u as *mut _ as *mut c_void,
+            &mut p_n as *mut _ as *mut c_void,
+        ];
+        ctx.launch(self.fn_geglu, (((total_elems + 255) / 256) as u32, 1, 1), (256, 1, 1), 0, stream, &mut args)
+    }
+
+    pub fn logit_softcap(
+        &self,
+        ctx: &CudaContext,
+        logits: CuDevicePtr,
+        cap: f32,
+        total_elems: i32,
+        stream: CuStream,
+    ) -> Result<(), String> {
+        let mut p_l = logits;
+        let mut p_c = cap;
+        let mut p_n = total_elems;
+        let mut args: [*mut c_void; 3] = [
+            &mut p_l as *mut _ as *mut c_void,
+            &mut p_c as *mut _ as *mut c_void,
+            &mut p_n as *mut _ as *mut c_void,
+        ];
+        ctx.launch(self.fn_logit_softcap, (((total_elems + 255) / 256) as u32, 1, 1), (256, 1, 1), 0, stream, &mut args)
+    }
+
+    pub fn split_qkv_fused(
+        &self,
+        ctx: &CudaContext,
+        qkv: CuDevicePtr,
+        q: CuDevicePtr,
+        k: CuDevicePtr,
+        v: CuDevicePtr,
+        q_dim: i32,
+        kv_dim: i32,
+        batch: i32,
+        stream: CuStream,
+    ) -> Result<(), String> {
+        let mut p_qkv = qkv;
+        let mut p_q = q;
+        let mut p_k = k;
+        let mut p_v = v;
+        let mut p_qd = q_dim;
+        let mut p_kvd = kv_dim;
+        let mut p_b = batch;
+        let total = q_dim + 2 * kv_dim;
+        let mut args: [*mut c_void; 7] = [
+            &mut p_qkv as *mut _ as *mut c_void,
+            &mut p_q as *mut _ as *mut c_void,
+            &mut p_k as *mut _ as *mut c_void,
+            &mut p_v as *mut _ as *mut c_void,
+            &mut p_qd as *mut _ as *mut c_void,
+            &mut p_kvd as *mut _ as *mut c_void,
+            &mut p_b as *mut _ as *mut c_void,
+        ];
+        ctx.launch(self.fn_split_qkv_fused, (((total + 255) / 256) as u32, batch as u32, 1), (256, 1, 1), 0, stream, &mut args)
+    }
+
+    pub fn swiglu_fused(
+        &self,
+        ctx: &CudaContext,
+        gate_up: CuDevicePtr,
+        out: CuDevicePtr,
+        ffn_dim: i32,
+        batch: i32,
+        stream: CuStream,
+    ) -> Result<(), String> {
+        let mut p_gu = gate_up;
+        let mut p_o = out;
+        let mut p_f = ffn_dim;
+        let mut p_b = batch;
+        let mut args: [*mut c_void; 4] = [
+            &mut p_gu as *mut _ as *mut c_void,
+            &mut p_o as *mut _ as *mut c_void,
+            &mut p_f as *mut _ as *mut c_void,
+            &mut p_b as *mut _ as *mut c_void,
+        ];
+        ctx.launch(self.fn_swiglu_fused, (((ffn_dim + 255) / 256) as u32, batch as u32, 1), (256, 1, 1), 0, stream, &mut args)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn kv_update_f16(
         &self,
@@ -1339,6 +1599,44 @@ impl GpuKernels {
         v_type: i32,
         stream: CuStream,
     ) -> Result<(), String> {
+        self.gqa_attention_f16_softcap(
+            ctx, q, k_cache, v_cache, sinks, out_gate, out, out_q8,
+            n_q_heads, n_kv_heads, head_dim, start_pos, d_pos_ptr, window_size, scale, 0.0, batch, k_type, v_type, stream,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn gqa_attention_f16_softcap(
+        &self,
+        ctx: &CudaContext,
+        q: CuDevicePtr,
+        k_cache: CuDevicePtr,
+        v_cache: CuDevicePtr,
+        sinks: CuDevicePtr,
+        out_gate: CuDevicePtr,
+        out: CuDevicePtr,
+        out_q8: CuDevicePtr,
+        n_q_heads: i32,
+        n_kv_heads: i32,
+        head_dim: i32,
+        start_pos: i32,
+        d_pos_ptr: CuDevicePtr,
+        window_size: i32,
+        scale: f32,
+        softcap: f32,
+        batch: i32,
+        k_type: i32,
+        v_type: i32,
+        stream: CuStream,
+    ) -> Result<(), String> {
+        if head_dim <= 0 || head_dim > 256 || n_q_heads <= 0 || n_kv_heads <= 0 || batch <= 0 {
+            return Err(format!(
+                "gqa_attention_f16 unsupported dims: head_dim={head_dim} (max 256), n_q={n_q_heads}, n_kv={n_kv_heads}, batch={batch}"
+            ));
+        }
+        if out_q8 != 0 && (head_dim & 31) != 0 {
+            return Err(format!("gqa_attention_f16 fused Q8_1 requires head_dim % 32 == 0 (got {head_dim})"));
+        }
         let mut p_q = q;
         let mut p_kc = k_cache;
         let mut p_vc = v_cache;
@@ -1355,6 +1653,7 @@ impl GpuKernels {
         let mut p_sc = scale;
         let mut p_kt = k_type;
         let mut p_vt = v_type;
+        let mut p_cap = softcap;
         // FlashAttention-2 16-query tiled prefill path: 16x fewer KV cache reads during long prefill!
         if batch >= 8 && d_pos_ptr == 0 && (head_dim & 31) == 0 && head_dim <= 256 {
             let mut p_b = batch;
@@ -1387,7 +1686,7 @@ impl GpuKernels {
                 &mut args_pf,
             );
         }
-        let mut args: [*mut c_void; 16] = [
+        let mut args: Vec<*mut c_void> = vec![
             &mut p_q as *mut _ as *mut c_void,
             &mut p_kc as *mut _ as *mut c_void,
             &mut p_vc as *mut _ as *mut c_void,
@@ -1404,6 +1703,7 @@ impl GpuKernels {
             &mut p_sc as *mut _ as *mut c_void,
             &mut p_kt as *mut _ as *mut c_void,
             &mut p_vt as *mut _ as *mut c_void,
+            &mut p_cap as *mut _ as *mut c_void,
         ];
         ctx.launch(
             self.fn_gqa_attn_f16,
@@ -1447,11 +1747,58 @@ impl GpuKernels {
         v_type: i32,
         stream: CuStream,
     ) -> Result<(), String> {
+        self.qk_norm_rope_kv_update_f16_ex(
+            ctx, q, k, v, q_norm_w, k_norm_w, 0, k_cache, v_cache,
+            n_q_heads, n_kv_heads, head_dim, rope_dim, eps, start_pos, d_pos_ptr, max_seq, batch,
+            freq_base, freq_scale, yarn_ext_factor, yarn_attn_factor, yarn_beta_fast, yarn_beta_slow, orig_ctx, mode, k_type, v_type, stream,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn qk_norm_rope_kv_update_f16_ex(
+        &self,
+        ctx: &CudaContext,
+        q: CuDevicePtr,
+        k: CuDevicePtr,
+        v: CuDevicePtr,
+        q_norm_w: CuDevicePtr,
+        k_norm_w: CuDevicePtr,
+        rope_factors: CuDevicePtr,
+        k_cache: CuDevicePtr,
+        v_cache: CuDevicePtr,
+        n_q_heads: i32,
+        n_kv_heads: i32,
+        head_dim: i32,
+        rope_dim: i32,
+        eps: f32,
+        start_pos: i32,
+        d_pos_ptr: CuDevicePtr,
+        max_seq: i32,
+        batch: i32,
+        freq_base: f32,
+        freq_scale: f32,
+        yarn_ext_factor: f32,
+        yarn_attn_factor: f32,
+        yarn_beta_fast: f32,
+        yarn_beta_slow: f32,
+        orig_ctx: i32,
+        mode: i32,
+        k_type: i32,
+        v_type: i32,
+        stream: CuStream,
+    ) -> Result<(), String> {
+        // n_q_heads == 0 is valid: the Qwen4 MTP catch-up only updates the K/V cache.
+        if head_dim <= 0 || head_dim > 256 || rope_dim < 0 || rope_dim > head_dim || n_q_heads < 0 || n_kv_heads <= 0 || batch <= 0 {
+            return Err(format!(
+                "qk_norm_rope_kv_update_f16 unsupported dims: head_dim={head_dim} (max 256), rope_dim={rope_dim}, n_q={n_q_heads}, n_kv={n_kv_heads}, batch={batch}"
+            ));
+        }
         let mut p_q = q;
         let mut p_k = k;
         let mut p_v = v;
         let mut p_qn = q_norm_w;
         let mut p_kn = k_norm_w;
+        let mut p_rf = rope_factors;
         let mut p_kc = k_cache;
         let mut p_vc = v_cache;
         let mut p_nq = n_q_heads;
@@ -1472,12 +1819,13 @@ impl GpuKernels {
         let mut p_m = mode;
         let mut p_kt = k_type;
         let mut p_vt = v_type;
-        let mut args: [*mut c_void; 25] = [
+        let mut args: Vec<*mut c_void> = vec![
             &mut p_q as *mut _ as *mut c_void,
             &mut p_k as *mut _ as *mut c_void,
             &mut p_v as *mut _ as *mut c_void,
             &mut p_qn as *mut _ as *mut c_void,
             &mut p_kn as *mut _ as *mut c_void,
+            &mut p_rf as *mut _ as *mut c_void,
             &mut p_kc as *mut _ as *mut c_void,
             &mut p_vc as *mut _ as *mut c_void,
             &mut p_nq as *mut _ as *mut c_void,
@@ -2491,5 +2839,169 @@ impl GpuKernels {
             &mut a2 as *mut _ as *mut c_void,
         ];
         ctx.launch(self.fn_vis_gelu, (((n + 255) / 256) as u32, 1, 1), (256, 1, 1), 0, stream, &mut args)
+    }
+
+    pub fn q35_ssm_norm_gate_q8_1(
+        &self, ctx: &CudaContext, gdn_out: CuDevicePtr, ssm_norm: CuDevicePtr, z_buf: CuDevicePtr,
+        out_f32: CuDevicePtr, out_q8: CuDevicePtr, h_v: i32, z_stride: i32, z_offset: i32,
+        eps: f32, batch: i32, stream: CuStream,
+    ) -> Result<(), String> {
+        let mut a0 = gdn_out; let mut a1 = ssm_norm; let mut a2 = z_buf; let mut a3 = out_f32;
+        let mut a4 = out_q8; let mut a5 = h_v; let mut a6 = z_stride; let mut a7 = z_offset; let mut a8 = eps;
+        let mut args: [*mut c_void; 9] = [
+            &mut a0 as *mut _ as *mut c_void, &mut a1 as *mut _ as *mut c_void, &mut a2 as *mut _ as *mut c_void,
+            &mut a3 as *mut _ as *mut c_void, &mut a4 as *mut _ as *mut c_void, &mut a5 as *mut _ as *mut c_void,
+            &mut a6 as *mut _ as *mut c_void, &mut a7 as *mut _ as *mut c_void, &mut a8 as *mut _ as *mut c_void,
+        ];
+        ctx.launch(self.fn_q35_ssm_norm_gate, (h_v as u32, batch as u32, 1), (128, 1, 1), 0, stream, &mut args)
+    }
+
+    pub fn q35_pack_ba(
+        &self, ctx: &CudaContext, beta: CuDevicePtr, alpha: CuDevicePtr, ba_out: CuDevicePtr,
+        h_v: i32, batch: i32, stream: CuStream,
+    ) -> Result<(), String> {
+        let mut a0 = beta; let mut a1 = alpha; let mut a2 = ba_out; let mut a3 = h_v; let mut a4 = batch;
+        let mut args: [*mut c_void; 5] = [
+            &mut a0 as *mut _ as *mut c_void, &mut a1 as *mut _ as *mut c_void, &mut a2 as *mut _ as *mut c_void,
+            &mut a3 as *mut _ as *mut c_void, &mut a4 as *mut _ as *mut c_void,
+        ];
+        let tot = (batch * 2 * h_v) as u32;
+        ctx.launch(self.fn_q35_pack_ba, ((tot + 255) / 256, 1, 1), (256, 1, 1), 0, stream, &mut args)
+    }
+
+    // =========================================================================
+    // DeepSeek-V2 / V3 / R1 / Moonlight Multi-Head Latent Attention (MLA)
+    // =========================================================================
+    pub fn mla_extract_kv_cmpr(
+        &self, ctx: &CudaContext, kv_cmpr_pe: CuDevicePtr, kv_cmpr_out: CuDevicePtr,
+        kv_lora: i32, total_stride: i32, batch: i32, stream: CuStream,
+    ) -> Result<(), String> {
+        let mut a0 = kv_cmpr_pe; let mut a1 = kv_cmpr_out; let mut a2 = kv_lora; let mut a3 = total_stride; let mut a4 = batch;
+        let mut args: [*mut c_void; 5] = [
+            &mut a0 as *mut _ as *mut c_void, &mut a1 as *mut _ as *mut c_void, &mut a2 as *mut _ as *mut c_void,
+            &mut a3 as *mut _ as *mut c_void, &mut a4 as *mut _ as *mut c_void,
+        ];
+        let tot = (batch * kv_lora) as u32;
+        ctx.launch(self.fn_mla_extract_kv_cmpr, ((tot + 255) / 256, 1, 1), (256, 1, 1), 0, stream, &mut args)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn mla_split_q_and_rope(
+        &self, ctx: &CudaContext, q_full: CuDevicePtr, q_nope_hbd: CuDevicePtr, q_pe_bhr: CuDevicePtr,
+        n_heads: i32, nope: i32, rope_dim: i32, start_pos: i32, batch: i32,
+        freq_base: f32, freq_scale: f32, yarn_ext_factor: f32, yarn_attn_factor: f32,
+        yarn_beta_fast: f32, yarn_beta_slow: f32, orig_ctx: i32, stream: CuStream,
+    ) -> Result<(), String> {
+        let mut a0 = q_full; let mut a1 = q_nope_hbd; let mut a2 = q_pe_bhr;
+        let mut a3 = n_heads; let mut a4 = nope; let mut a5 = rope_dim; let mut a6 = start_pos; let mut a7 = batch;
+        let mut a8 = freq_base; let mut a9 = freq_scale; let mut a10 = yarn_ext_factor; let mut a11 = yarn_attn_factor;
+        let mut a12 = yarn_beta_fast; let mut a13 = yarn_beta_slow; let mut a14 = orig_ctx;
+        let mut args: [*mut c_void; 15] = [
+            &mut a0 as *mut _ as *mut c_void, &mut a1 as *mut _ as *mut c_void, &mut a2 as *mut _ as *mut c_void,
+            &mut a3 as *mut _ as *mut c_void, &mut a4 as *mut _ as *mut c_void, &mut a5 as *mut _ as *mut c_void,
+            &mut a6 as *mut _ as *mut c_void, &mut a7 as *mut _ as *mut c_void, &mut a8 as *mut _ as *mut c_void,
+            &mut a9 as *mut _ as *mut c_void, &mut a10 as *mut _ as *mut c_void, &mut a11 as *mut _ as *mut c_void,
+            &mut a12 as *mut _ as *mut c_void, &mut a13 as *mut _ as *mut c_void, &mut a14 as *mut _ as *mut c_void,
+        ];
+        ctx.launch(self.fn_mla_split_q_rope, (n_heads as u32, batch as u32, 1), (256, 1, 1), 0, stream, &mut args)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn mla_k_cache_absorbed(
+        &self, ctx: &CudaContext, kv_cmpr_norm: CuDevicePtr, kv_cmpr_pe: CuDevicePtr, k_cache: CuDevicePtr,
+        kv_lora: i32, rope_dim: i32, start_pos: i32, max_seq: i32, batch: i32,
+        freq_base: f32, freq_scale: f32, yarn_ext_factor: f32, yarn_attn_factor: f32,
+        yarn_beta_fast: f32, yarn_beta_slow: f32, orig_ctx: i32, stream: CuStream,
+    ) -> Result<(), String> {
+        let mut a0 = kv_cmpr_norm; let mut a1 = kv_cmpr_pe; let mut a2 = k_cache;
+        let mut a3 = kv_lora; let mut a4 = rope_dim; let mut a5 = start_pos; let mut a6 = max_seq;
+        let mut a7 = freq_base; let mut a8 = freq_scale; let mut a9 = yarn_ext_factor; let mut a10 = yarn_attn_factor;
+        let mut a11 = yarn_beta_fast; let mut a12 = yarn_beta_slow; let mut a13 = orig_ctx;
+        let mut args: [*mut c_void; 14] = [
+            &mut a0 as *mut _ as *mut c_void, &mut a1 as *mut _ as *mut c_void, &mut a2 as *mut _ as *mut c_void,
+            &mut a3 as *mut _ as *mut c_void, &mut a4 as *mut _ as *mut c_void, &mut a5 as *mut _ as *mut c_void,
+            &mut a6 as *mut _ as *mut c_void, &mut a7 as *mut _ as *mut c_void, &mut a8 as *mut _ as *mut c_void,
+            &mut a9 as *mut _ as *mut c_void, &mut a10 as *mut _ as *mut c_void, &mut a11 as *mut _ as *mut c_void,
+            &mut a12 as *mut _ as *mut c_void, &mut a13 as *mut _ as *mut c_void,
+        ];
+        ctx.launch(self.fn_mla_k_cache_absorbed, (1, batch as u32, 1), (256, 1, 1), 0, stream, &mut args)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn mla_k_cache_unabsorbed(
+        &self, ctx: &CudaContext, kv_expanded: CuDevicePtr, kv_cmpr_pe: CuDevicePtr,
+        k_cache: CuDevicePtr, v_cache: CuDevicePtr,
+        n_heads: i32, nope: i32, v_dim: i32, kv_lora: i32, rope_dim: i32,
+        start_pos: i32, max_seq: i32, batch: i32,
+        freq_base: f32, freq_scale: f32, yarn_ext_factor: f32, yarn_attn_factor: f32,
+        yarn_beta_fast: f32, yarn_beta_slow: f32, orig_ctx: i32, stream: CuStream,
+    ) -> Result<(), String> {
+        let mut a0 = kv_expanded; let mut a1 = kv_cmpr_pe; let mut a2 = k_cache; let mut a3 = v_cache;
+        let mut a4 = n_heads; let mut a5 = nope; let mut a6 = v_dim; let mut a7 = kv_lora; let mut a8 = rope_dim;
+        let mut a9 = start_pos; let mut a10 = max_seq;
+        let mut a11 = freq_base; let mut a12 = freq_scale; let mut a13 = yarn_ext_factor; let mut a14 = yarn_attn_factor;
+        let mut a15 = yarn_beta_fast; let mut a16 = yarn_beta_slow; let mut a17 = orig_ctx;
+        let mut args: [*mut c_void; 18] = [
+            &mut a0 as *mut _ as *mut c_void, &mut a1 as *mut _ as *mut c_void, &mut a2 as *mut _ as *mut c_void,
+            &mut a3 as *mut _ as *mut c_void, &mut a4 as *mut _ as *mut c_void, &mut a5 as *mut _ as *mut c_void,
+            &mut a6 as *mut _ as *mut c_void, &mut a7 as *mut _ as *mut c_void, &mut a8 as *mut _ as *mut c_void,
+            &mut a9 as *mut _ as *mut c_void, &mut a10 as *mut _ as *mut c_void, &mut a11 as *mut _ as *mut c_void,
+            &mut a12 as *mut _ as *mut c_void, &mut a13 as *mut _ as *mut c_void, &mut a14 as *mut _ as *mut c_void,
+            &mut a15 as *mut _ as *mut c_void, &mut a16 as *mut _ as *mut c_void, &mut a17 as *mut _ as *mut c_void,
+        ];
+        ctx.launch(self.fn_mla_k_cache_unabsorbed, (n_heads as u32, batch as u32, 1), (256, 1, 1), 0, stream, &mut args)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn mla_concat_q_absorbed(
+        &self, ctx: &CudaContext, q_abs_hbd: CuDevicePtr, q_pe_bhr: CuDevicePtr, q_cur_out: CuDevicePtr,
+        n_heads: i32, kv_lora: i32, rope_dim: i32, batch: i32, stream: CuStream,
+    ) -> Result<(), String> {
+        let mut a0 = q_abs_hbd; let mut a1 = q_pe_bhr; let mut a2 = q_cur_out;
+        let mut a3 = n_heads; let mut a4 = kv_lora; let mut a5 = rope_dim; let mut a6 = batch;
+        let mut args: [*mut c_void; 7] = [
+            &mut a0 as *mut _ as *mut c_void, &mut a1 as *mut _ as *mut c_void, &mut a2 as *mut _ as *mut c_void,
+            &mut a3 as *mut _ as *mut c_void, &mut a4 as *mut _ as *mut c_void, &mut a5 as *mut _ as *mut c_void,
+            &mut a6 as *mut _ as *mut c_void,
+        ];
+        ctx.launch(self.fn_mla_concat_q_absorbed, (n_heads as u32, batch as u32, 1), (256, 1, 1), 0, stream, &mut args)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn mla_attention_f16(
+        &self, ctx: &CudaContext, q: CuDevicePtr, k_cache: CuDevicePtr, v_cache: CuDevicePtr, out: CuDevicePtr,
+        n_q_heads: i32, n_kv_heads: i32, head_dim_k: i32, head_dim_v: i32, k_stride: i32, v_stride: i32,
+        start_pos: i32, batch: i32, scale: f32, out_hbd: bool, stream: CuStream,
+    ) -> Result<(), String> {
+        if head_dim_k <= 0 || head_dim_k > 640 || head_dim_v <= 0 || head_dim_v > 512 || n_q_heads <= 0 || n_kv_heads <= 0 || batch <= 0 {
+            return Err(format!(
+                "mla_attention_f16 unsupported dims: head_dim_k={head_dim_k} (max 640), head_dim_v={head_dim_v} (max 512), n_q={n_q_heads}, n_kv={n_kv_heads}, batch={batch}"
+            ));
+        }
+        let mut a0 = q; let mut a1 = k_cache; let mut a2 = v_cache; let mut a3 = out;
+        let mut a4 = n_q_heads; let mut a5 = n_kv_heads; let mut a6 = head_dim_k; let mut a7 = head_dim_v;
+        let mut a8 = k_stride; let mut a9 = v_stride; let mut a10 = start_pos; let mut a11 = batch;
+        let mut a12 = scale; let mut a13: i32 = if out_hbd { 1 } else { 0 };
+        let mut args: [*mut c_void; 14] = [
+            &mut a0 as *mut _ as *mut c_void, &mut a1 as *mut _ as *mut c_void, &mut a2 as *mut _ as *mut c_void,
+            &mut a3 as *mut _ as *mut c_void, &mut a4 as *mut _ as *mut c_void, &mut a5 as *mut _ as *mut c_void,
+            &mut a6 as *mut _ as *mut c_void, &mut a7 as *mut _ as *mut c_void, &mut a8 as *mut _ as *mut c_void,
+            &mut a9 as *mut _ as *mut c_void, &mut a10 as *mut _ as *mut c_void, &mut a11 as *mut _ as *mut c_void,
+            &mut a12 as *mut _ as *mut c_void, &mut a13 as *mut _ as *mut c_void,
+        ];
+        ctx.launch(self.fn_mla_attn_f16, (n_q_heads as u32, batch as u32, 1), (128, 1, 1), 0, stream, &mut args)
+    }
+
+    pub fn mla_permute_hbd_to_bhd(
+        &self, ctx: &CudaContext, src_hbd: CuDevicePtr, dst_bhd: CuDevicePtr,
+        h: i32, batch: i32, d: i32, stream: CuStream,
+    ) -> Result<(), String> {
+        let mut a0 = src_hbd; let mut a1 = dst_bhd; let mut a2 = h; let mut a3 = batch; let mut a4 = d;
+        let mut args: [*mut c_void; 5] = [
+            &mut a0 as *mut _ as *mut c_void, &mut a1 as *mut _ as *mut c_void, &mut a2 as *mut _ as *mut c_void,
+            &mut a3 as *mut _ as *mut c_void, &mut a4 as *mut _ as *mut c_void,
+        ];
+        let tot = (batch * h * d) as u32;
+        ctx.launch(self.fn_mla_permute_hbd_bhd, ((tot + 255) / 256, 1, 1), (256, 1, 1), 0, stream, &mut args)
     }
 }

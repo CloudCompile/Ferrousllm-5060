@@ -1499,20 +1499,21 @@ impl RamExpertCache {
     }
 
     /// Frequency-aware LFU-LRU allocation: evicts cold 1-hit experts before warm multi-hit experts!
-    pub fn alloc_slot_lfu(
+    /// Returns `None` if every RAM slot is currently protected/reserved (never silently clobbers slot 0!).
+    pub fn try_alloc_slot_lfu(
         &mut self,
         key: ExpertKey,
         protected: &[usize],
         hit_counts: &[u32],
         n_experts: usize,
-    ) -> usize {
+    ) -> Option<usize> {
         if let Some(&existing) = self.map.get(&key) {
             self.clock += 1;
             self.slots[existing].last_used = self.clock;
-            return existing;
+            return Some(existing);
         }
         // Prefer empty slot first; otherwise evict lowest (hit_count, last_used) victim!
-        let mut victim = 0usize;
+        let mut victim: Option<usize> = None;
         let mut best_score = u64::MAX;
         let use_lfu = !hit_counts.is_empty() && n_experts > 0;
         for (i, s) in self.slots.iter().enumerate() {
@@ -1524,7 +1525,7 @@ impl RamExpertCache {
                 continue;
             }
             let Some(k) = s.key else {
-                victim = i;
+                victim = Some(i);
                 break;
             };
             let freq = if use_lfu {
@@ -1533,22 +1534,35 @@ impl RamExpertCache {
                 0
             };
             let score = (freq << 32) | (s.last_used & 0xFFFF_FFFF);
-            if score < best_score {
+            if victim.is_none() || score < best_score {
                 best_score = score;
-                victim = i;
+                victim = Some(i);
             }
         }
-        if let Some(old_key) = self.slots[victim].key.take() {
+        let v = victim?;
+        if let Some(old_key) = self.slots[v].key.take() {
             self.map.remove(&old_key);
         }
         self.clock += 1;
-        self.slots[victim] = RamSlot {
+        self.slots[v] = RamSlot {
             key: Some(key),
             last_used: self.clock,
             head_skips: [0; 3],
         };
-        self.map.insert(key, victim);
-        victim
+        self.map.insert(key, v);
+        Some(v)
+    }
+
+    /// Frequency-aware LFU-LRU allocation (panics only if caller protects every single slot in cache).
+    pub fn alloc_slot_lfu(
+        &mut self,
+        key: ExpertKey,
+        protected: &[usize],
+        hit_counts: &[u32],
+        n_experts: usize,
+    ) -> usize {
+        self.try_alloc_slot_lfu(key, protected, hit_counts, n_experts)
+            .expect("RamExpertCache exhausted: all RAM slots are currently protected/in-use")
     }
 
     #[inline]

@@ -1,3 +1,5 @@
+> **Superseded for Head-to-Head Comparisons by [`BENCHMARKS_V2.md`](BENCHMARKS_V2.md) (2026-12-21):** This file preserves the early Wave 7 internal roofline & optimization history (including archived dense models). For fair V2 benchmarks vs. 47-config tuned `llama.cpp b13548` & fixed Ollama `v0.40.14` plus verified intelligence parity, see **[BENCHMARKS_V2.md](BENCHMARKS_V2.md)**.
+
 # FerrousLLM — Wave 7 Final Benchmark & Physical Roofline Report
 
 **Date**: 2026-12-15  

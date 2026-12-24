@@ -1,3 +1,5 @@
+> **Superseded by [`BENCHMARKS_V2.md`](BENCHMARKS_V2.md) (2026-12-21):** This file preserves the earlier `v0.3.0` (`llama.cpp b13363`, repeated-prompt) logs for transparency. For fair apples-to-apples real-prompt benchmarks (**zero repeated prompts**, 47-config tuned `llama.cpp b13548`, fixed Ollama `use_mmap=true`, matched `<think>` ON/OFF, and 48-task intelligence parity), see **[BENCHMARKS_V2.md](BENCHMARKS_V2.md)**.
+
 # Head-to-Head Benchmark: `ferrous-llm` vs. `llama.cpp b13363` vs. `Ollama v0.40.14`
 
 **Date**: 2026-12-16  
