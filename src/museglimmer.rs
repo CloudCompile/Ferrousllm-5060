@@ -525,10 +525,14 @@ impl MuseGlimmerModel {
             self.x_norm.ptr, self.x_q8.ptr, dim as i32, eps, 1, stream,
         )?;
         self.dbg_sync(stream, "output_norm")?;
-        if self.kv_pos == self.dump_pos { self.dump(999, "out_norm", self.x_norm.ptr, dim);
+        if self.kv_pos == self.dump_pos {
+            self.dump(999, "out_norm", self.x_norm.ptr, dim);
+        }
         self.mm(&self.output, self.x_norm.ptr, self.x_q8.ptr, self.logits.ptr)?;
         self.dbg_sync(stream, "lm_head")?;
-        self.dump(999, "logits_raw", self.logits.ptr, self.cfg.vocab_size); }
+        if self.kv_pos == self.dump_pos {
+            self.dump(999, "logits_raw", self.logits.ptr, self.cfg.vocab_size);
+        }
         let v = self.cfg.vocab_size as i32;
         if (self.cfg.logit_scale - 1.0).abs() > 1e-6 {
             self.kernels.vec_scale(&self.cuda, self.logits.ptr, self.cfg.logit_scale, v, stream)?;
