@@ -548,6 +548,7 @@ impl MuseGlimmerModel {
     }
 
     pub fn logits_row_mut(&mut self) -> &mut [f32] {
+        let _ = self.cuda.sync_stream(self.cuda.compute_stream);
         let n = self.cfg.vocab_size;
         if self.cpu_logits.len() != n {
             self.cpu_logits = vec![0.0f32; n];
