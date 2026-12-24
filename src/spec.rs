@@ -278,9 +278,10 @@ pub fn generate_incremental_abortable(
 
     // Opt-in: verify only as many drafts as recent acceptance justifies (see spec_adapt).
     // Off by default, and it can only shorten the verify batch, never lengthen it.
-    let adapt_enabled = std::env::var("FERROUS_ADAPTIVE_SPEC")
-        .map(|v| matches!(v.trim(), "1" | "true" | "yes"))
-        .unwrap_or(false);
+    let adapt_enabled = crate::techniques::ADAPTIVE_SPEC.load(std::sync::atomic::Ordering::Relaxed)
+        || std::env::var("FERROUS_ADAPTIVE_SPEC")
+            .map(|v| matches!(v.trim(), "1" | "true" | "yes"))
+            .unwrap_or(false);
     let mut adapt: Option<crate::spec_adapt::AdaptiveDepth> = None;
 
     while generated.len() < max_new_tokens {
@@ -392,7 +393,7 @@ pub fn generate_incremental_abortable(
 
             let mut batch_in = Vec::with_capacity(m + 1);
             batch_in.push(cur_tok);
-            batch_in.extend_from_slice(&proposed);
+            batch_in.extend_from_slice(&proposed[..m]);
 
             let (_, n_rows) = target.forward_tokens(&batch_in, true, greedy_fast, &mut stats)?;
             debug_assert_eq!(n_rows, m + 1);
