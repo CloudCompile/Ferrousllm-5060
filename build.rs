@@ -117,7 +117,11 @@ unsafe fn compile_with_nvrtc_handle(
                 let _ = get_log(prog, log_buf.as_mut_ptr() as *mut c_char);
                 let log_str = CStr::from_ptr(log_buf.as_ptr() as *const c_char).to_string_lossy();
                 let _ = destroy(&mut prog);
-                panic!("nvrtc failed compiling {cu_name} (rc={crc}):\n{log_str}");
+                panic!(
+                    "nvrtc failed compiling {cu_name} (rc={crc}):\n{log_str}\n\n\
+                     If this reports an unsupported architecture, the local NVRTC predates the \
+                     target GPU: install CUDA 12.8+ for sm_120, or set LUMISERVE_CUDA_ARCH=sm_90."
+                );
             }
 
             let mut ptx_sz = 0usize;
@@ -527,10 +531,18 @@ fn main() {
     println!("cargo:rerun-if-env-changed=FERROUS_CUDA_HOST_COMPILER");
     println!("cargo:rerun-if-env-changed=FERROUS_USE_NVRTC");
 
-    // Target sm_75 PTX by default so the single binary runs across GTX 16xx, RTX 20xx, 30xx, 40xx & 50xx!
+    // Default to Blackwell (sm_120): this tree targets an RTX 5060, and native PTX skips the
+    // driver-side JIT of sm_75 code. Override for other cards, or when the local CUDA toolkit
+    // predates 12.8 (the first release that accepts sm_120).
     let cuda_arch = env::var("LUMISERVE_CUDA_ARCH")
         .or_else(|_| env::var("FERROUS_CUDA_ARCH"))
-        .unwrap_or_else(|_| "sm_75".to_string());
+        .unwrap_or_else(|_| {
+            println!(
+                "cargo:warning=building kernels for sm_120 (RTX 50-series / Blackwell). \
+                 Set LUMISERVE_CUDA_ARCH=sm_90 or sm_75 for a portable binary."
+            );
+            "sm_120".to_string()
+        });
 
     build_kernels(&manifest_dir, &kernels_dir, &out_dir, &cuda_arch);
 }

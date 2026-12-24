@@ -196,6 +196,10 @@ pub struct CudaContext {
     pub device_name: String,
     pub total_vram: usize,
     pub sm_count: i32,
+    /// Compute capability major.minor (`12.0` on Blackwell consumer / sm_120).
+    pub cc_major: i32,
+    pub cc_minor: i32,
+    pub l2_bytes: usize,
     pub compute_stream: CuStream,
     pub copy_stream: CuStream,
     pub allocated_vram: AtomicUsize,
@@ -229,6 +233,12 @@ impl CudaContext {
             cu_check((api.cuDeviceTotalMem_v2)(&mut total_vram, device), "cuDeviceTotalMem")?;
             let mut sm_count = 0i32;
             let _ = (api.cuDeviceGetAttribute)(&mut sm_count, 16, device);
+            let mut cc_major = 0i32;
+            let mut cc_minor = 0i32;
+            let _ = (api.cuDeviceGetAttribute)(&mut cc_major, 75, device);
+            let _ = (api.cuDeviceGetAttribute)(&mut cc_minor, 76, device);
+            let mut l2_bytes = 0i32;
+            let _ = (api.cuDeviceGetAttribute)(&mut l2_bytes, 38, device);
 
             let mut ctx: CuContext = ptr::null_mut();
             // CU_CTX_SCHED_AUTO (0) | CU_CTX_MAP_HOST (8): zero-copy mapped host memory without CPU spin power theft!
@@ -246,6 +256,9 @@ impl CudaContext {
                 device_name,
                 total_vram,
                 sm_count,
+                cc_major,
+                cc_minor,
+                l2_bytes: l2_bytes.max(0) as usize,
                 compute_stream,
                 copy_stream,
                 allocated_vram: AtomicUsize::new(0),
