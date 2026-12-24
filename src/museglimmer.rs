@@ -315,6 +315,7 @@ impl MuseGlimmerModel {
         if std::env::var_os("FERROUS_MG_DEBUG").is_none() {
             return Ok(());
         }
+        eprintln!("[mg-dbg] {op}");
         self.cuda.sync_stream(stream).map_err(|e| format!("muse-glimmer {op}: {e}"))
     }
 
