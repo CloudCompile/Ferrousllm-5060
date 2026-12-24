@@ -326,6 +326,7 @@ impl MuseGlimmerModel {
         if std::env::var_os("FERROUS_MG_DUMP").is_none() {
             return;
         }
+        let _ = self.cuda.sync_stream(self.cuda.compute_stream);
         let mut v = vec![0.0f32; n];
         let bytes = unsafe { std::slice::from_raw_parts_mut(v.as_mut_ptr() as *mut u8, n * 4) };
         if self.cuda.d2h(bytes, ptr).is_ok() {
