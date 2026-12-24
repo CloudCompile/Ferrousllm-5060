@@ -533,8 +533,14 @@ impl MuseGlimmerModel {
         if (self.cfg.logit_scale - 1.0).abs() > 1e-6 {
             self.kernels.vec_scale(&self.cuda, self.logits.ptr, self.cfg.logit_scale, v, stream)?;
         }
+        if self.kv_pos == self.dump_pos && std::env::var_os("FERROUS_MG_DUMP").is_some() {
+            self.dump(999, "logits_scaled", self.logits.ptr, v as usize);
+        }
         if self.cfg.softcap > 0.0 {
             self.kernels.logit_softcap(&self.cuda, self.logits.ptr, self.cfg.softcap, v, stream)?;
+        }
+        if self.kv_pos == self.dump_pos && std::env::var_os("FERROUS_MG_DUMP").is_some() {
+            self.dump(999, "logits_final", self.logits.ptr, v as usize);
         }
 
         self.kv_pos += 1;
