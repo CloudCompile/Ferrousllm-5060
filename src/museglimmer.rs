@@ -249,6 +249,9 @@ impl MuseGlimmerModel {
         let tok_emb = gguf.tensor("token_embd.weight")?.clone();
         let output_norm = load_vec(&gguf, "output_norm.weight", &cuda)?;
         let output = Dense::load(&gguf, "output.weight", &cuda)?;
+        if cfg.vocab_size == 0 || cfg.vocab_size != output.rows {
+            cfg.vocab_size = output.rows;
+        }
 
         let q8 = |n: usize| (n / 32) * 40;
         let x = GpuBuf::alloc(&cuda, dim * 4)?;
