@@ -364,9 +364,11 @@ impl MuseGlimmerModel {
                 &self.cuda, self.x.ptr, l.attn_norm.ptr,
                 self.x_norm.ptr, self.x_q8.ptr, dim as i32, eps, 1, stream,
             )?;
+            self.dbg_sync(stream, "attn_norm")?;
 
             // gate comes from the *pre-norm* hidden state
             self.kernels.quantize_q8_1(&self.cuda, self.x.ptr, self.x_q8_raw.ptr, dim as i32, 1, stream)?;
+            self.dbg_sync(stream, "q8_raw")?;
             self.mm(&l.w_gate, self.x.ptr, self.x_q8_raw.ptr, self.gate.ptr)?;
             self.dbg_sync(stream, "gate")?;
 
