@@ -193,6 +193,7 @@ pub struct MuseGlimmerModel {
     ffn_up: GpuBuf,
     ffn_q8: GpuBuf,
     logits: GpuBuf,
+    ones: GpuBuf,
     cpu_logits: Vec<f32>,
     cpu_x: Vec<f32>,
     pub kv_pos: usize,
@@ -271,6 +272,12 @@ impl MuseGlimmerModel {
         let ffn_up = GpuBuf::alloc(&cuda, cfg.ffn_dim * 4)?;
         let ffn_q8 = GpuBuf::alloc(&cuda, q8(cfg.ffn_dim))?;
         let logits = GpuBuf::alloc(&cuda, cfg.vocab_size * 4)?;
+        let ones = GpuBuf::alloc(&cuda, dim * 4)?;
+        let ones_bytes = vec![1.0f32; dim];
+        cuda.h2d(
+            ones.ptr,
+            unsafe { std::slice::from_raw_parts(ones_bytes.as_ptr() as *const u8, dim * 4) },
+        )?;
 
         eprintln!(
             "[muse-glimmer] loaded {} layers, dim {}, ffn {}, {} heads / {} kv, sliding {} ({} sliding / {} full), ctx {} in {:.1}s",
@@ -308,6 +315,7 @@ impl MuseGlimmerModel {
             ffn_up,
             ffn_q8,
             logits,
+            ones,
             cpu_logits: vec![0.0; 0],
             cpu_x: vec![0.0; 0],
             kv_pos: 0,
@@ -384,6 +392,15 @@ impl MuseGlimmerModel {
 
         if self.kv_pos == self.dump_pos {
             self.dump(999, "x_emb", self.x.ptr, dim);
+        }
+
+        // The graph RMS-normalises the token embedding before layer 0 (weightless).
+        self.kernels.rms_norm_and_q8_1(
+            &self.cuda, self.x.ptr, self.ones.ptr, self.x.ptr, self.x_q8.ptr,
+            dim as i32, eps, 1, stream,
+        )?;
+        if self.kv_pos == self.dump_pos {
+            self.dump(999, "x_emb_norm", self.x.ptr, dim);
         }
 
         for il in 0..self.cfg.n_layers {
