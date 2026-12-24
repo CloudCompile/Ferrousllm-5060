@@ -17,6 +17,7 @@ mod qwen4;
 mod sampler;
 mod server;
 mod spec;
+mod techniques;
 mod tiered;
 mod tokenizer;
 mod vision;
@@ -132,6 +133,7 @@ OPTIONS:
   --xtc-probability <F> XTC exclusion probability (default: 0.0)
   --xtc-threshold <F>   XTC probability threshold (default: 0.10)
   --seed <N>            PRNG seed (default: 42)
+  --enable <LIST>       Comma-separated experimental techniques (docs/qwen4-specialization.md)
   --hw-info             Print the detected device profile and the derived memory plan, then exit
   --vram-mb <N>         Explicit VRAM budget in MiB (0 = auto, scaled to the card)
   --ram-mb <N>          Explicit RAM expert cache budget in MiB (0 = auto)
@@ -173,10 +175,12 @@ struct CliArgs {
     prompts_file: Option<String>,
     multi_turn_file: Option<String>,
     no_bos: bool,
+    enable: Vec<String>,
     max_batch: usize,
     chat: bool,
     max_tokens: usize,
     ctx: usize,
+    ctx_explicit: bool,
     hw_info: bool,
     kv_explicit: bool,
     kv_type_k: quant::KvQuant,
@@ -251,10 +255,12 @@ fn parse_args() -> Result<CliArgs, String> {
         prompts_file: None,
         multi_turn_file: None,
         no_bos: false,
+        enable: Vec::new(),
         max_batch: 0,
         chat: is_chat_cmd,
         max_tokens: if is_serve_cmd { 2048 } else if is_chat_cmd { 512 } else { 128 },
         ctx: 2048,
+        ctx_explicit: false,
         hw_info: false,
         kv_explicit: false,
         kv_type_k: quant::KvQuant::F16,
@@ -327,7 +333,7 @@ fn parse_args() -> Result<CliArgs, String> {
             "--max-batch" => { cli.max_batch = next(i)?.parse().map_err(|_| "bad --max-batch")?; i += 2; }
             "--chat" => { cli.chat = true; i += 1; }
             "--max-tokens" | "-n" => { cli.max_tokens = next(i)?.parse().map_err(|_| "bad --max-tokens")?; i += 2; }
-            "--ctx" | "-c" => { cli.ctx = next(i)?.parse().map_err(|_| "bad --ctx")?; i += 2; }
+            "--ctx" | "-c" => { cli.ctx = next(i)?.parse().map_err(|_| "bad --ctx")?; cli.ctx_explicit = true; i += 2; }
             "--kv-quant" => {
                 let q = quant::KvQuant::from_str(&next(i)?)?;
                 cli.kv_type_k = q;
@@ -351,6 +357,7 @@ fn parse_args() -> Result<CliArgs, String> {
             "--xtc-probability" => { cli.xtc_probability = next(i)?.parse().map_err(|_| "bad --xtc-probability")?; i += 2; }
             "--xtc-threshold" => { cli.xtc_threshold = next(i)?.parse().map_err(|_| "bad --xtc-threshold")?; i += 2; }
             "--seed" => { cli.seed = next(i)?.parse().map_err(|_| "bad --seed")?; i += 2; }
+            "--enable" => { cli.enable.push(next(i)?); i += 2; }
             "--hw-info" => { cli.hw_info = true; i += 1; }
             "--vram-mb" => { cli.vram_mb = next(i)?.parse().map_err(|_| "bad --vram-mb")?; i += 2; }
             "--ram-mb" => { cli.ram_mb = next(i)?.parse().map_err(|_| "bad --ram-mb")?; i += 2; }
@@ -450,6 +457,24 @@ fn auto_find_mtp(model_path: &std::path::Path, explicit: Option<&str>) -> Option
         }
     }
     None
+}
+
+/// Qwen4-35B-A3B is trained for far more context than the generic 2 KiB default, and its
+/// built-in MTP head is the cheapest speedup available. Nudge the defaults towards the
+/// model instead of making every run rediscover them, without overriding explicit flags.
+fn apply_qwen4_profile(cli: &mut CliArgs, arch: &str, tech: &techniques::Techniques) {
+    if arch != "qwen4exp" {
+        return;
+    }
+    if !cli.ctx_explicit {
+        cli.ctx = 16_384;
+        eprintln!("[qwen4] --ctx defaulted to 16384 for this model (pass --ctx to override)");
+    }
+    if cli.spec == "none" {
+        eprintln!("[qwen4] tip: --spec mtp uses the model's built-in MTP head; --spec ngram helps on long shared prefixes");
+    } else if tech.adaptive_spec {
+        eprintln!("[qwen4] adaptive-spec: requested, currently a stub (see docs/qwen4-specialization.md)");
+    }
 }
 
 fn print_hw_info(hw: &hwprofile::HwProfile) {
@@ -635,12 +660,14 @@ fn cmd_tokenize(cli: &CliArgs) -> Result<(), String> {
 
 fn run_main() -> Result<(), String> {
     let mut cli = parse_args()?;
+    let tech = techniques::Techniques::parse(&cli.enable)?;
     if cli.cmd == "info" {
         return cmd_info(&cli.model);
     }
     if cli.cmd == "tokenize" {
         return cmd_tokenize(&cli);
     }
+    tech.report();
 
     let cuda = Arc::new(CudaContext::new(0)?);
     let hw = hwprofile::HwProfile::detect(&cuda);
@@ -716,6 +743,8 @@ fn run_main() -> Result<(), String> {
         }
         arch_str
     };
+
+    apply_qwen4_profile(&mut cli, &peek_arch, &tech);
 
     // Detect DeepSeek-V2 / V3 / R1 / Moonlight (`deepseek2`) MLA + MoE architecture early!
     if peek_arch == "deepseek2" {
