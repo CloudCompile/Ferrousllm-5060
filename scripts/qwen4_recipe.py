@@ -84,7 +84,31 @@ DEFAULT = {
     "other": "Q6_K",
 }
 
+# Dense hybrid (Qwen3.8-27B, arch `qwen35`): no routed experts and no PLE table, so the
+# budget is a single pool and the usual 4-bit rule applies — protect what is small and
+# expensive to move (attention, GDN/SSM, norms), spend the rest on the wide FFN matrices.
+DENSE = {
+    "attn": "Q6_K",
+    "recurrent": "Q6_K",
+    "router": "Q6_K",
+    "shared_expert": "Q6_K",
+    "ffn_dense": "Q5_K",
+    "norm": "F32",
+    "embed_head": "Q6_K",
+    "engram": "Q6_K",
+    "experts_gate_up": "Q5_K",
+    "experts_down": "Q5_K",
+    "other": "Q6_K",
+}
+
 STREAMED = {"experts_gate_up", "experts_down", "engram"}
+
+
+def pick_profile(tensors):
+    """MoE with a routed-expert pool vs a plain dense hybrid."""
+    if any("_exps." in n or n.endswith("_exps.weight") for n, _d, _t in tensors):
+        return "qwen4", DEFAULT
+    return "qwen35-dense", DENSE
 
 
 def read_gguf_tensors(path):
@@ -255,6 +279,28 @@ def self_test():
         if fam == "norm":
             assert ty == "F32", "norms stay F32"
     print("  norms pinned to F32: ok")
+
+    # Qwen3.8-27B (arch qwen35) is dense: no expert pool, so the generator must not apply
+    # the expert recipe. Names from llama.cpp's convert.log for Qwen/Qwen3.8-27B.
+    q38 = [
+        ("token_embd.weight", (5120, 248320), 0),
+        ("blk.0.attn_norm.weight", (5120,), 0),
+        ("blk.0.attn_qkv.weight", (5120, 12288), 0),
+        ("blk.0.attn_qkv_gate.weight", (5120, 16384), 0),
+        ("blk.0.attn_gate.weight", (5120, 6144), 0),
+        ("blk.0.ssm_conv1d.weight", (4, 10240), 0),
+        ("blk.0.ssm_out.weight", (6144, 5120), 0),
+        ("blk.0.ffn_gate.weight", (5120, 17408), 0),
+        ("blk.0.ffn_up.weight", (5120, 17408), 0),
+        ("blk.0.ffn_down.weight", (17408, 5120), 0),
+        ("blk.0.attn_q_norm.weight", (256,), 0),
+    ]
+    name, prof = pick_profile(q38)
+    assert name == "qwen35-dense", name
+    assert prof["ffn_dense"] == "Q5_K", prof["ffn_dense"]
+    fams = {family_of(n) for n, _d, _t in q38}
+    assert "experts_gate_up" not in fams, "no tensor of a dense model may map to the expert family"
+    print(f"  dense profile picked: {name}, families {sorted(fams)}")
     print("self-test passed")
 
 
@@ -266,6 +312,7 @@ def main():
     ap.add_argument("--experts", default=None, help="override routed-expert type")
     ap.add_argument("--dense", default=None, help="override dense-path type")
     ap.add_argument("--engram", default=None, help="override PLE/Engram type")
+    ap.add_argument("--model", choices=("auto", "qwen4", "qwen35-dense"), default="auto")
     ap.add_argument("--out", default="tensor_types.txt")
     ap.add_argument("--self-test", action="store_true")
     a = ap.parse_args()
@@ -276,7 +323,12 @@ def main():
     if not a.gguf:
         ap.error("need a GGUF path (or --self-test)")
 
-    per_family = dict(DEFAULT)
+    detected, base = pick_profile(tensors)
+    if a.model != "auto":
+        detected = a.model
+        base = DEFAULT if a.model == "qwen4" else DENSE
+    per_family = dict(base)
+    print(f"profile: {detected}")
     if a.experts:
         per_family["experts_gate_up"] = a.experts
         per_family["experts_down"] = a.experts
@@ -297,7 +349,8 @@ def main():
             p = sum(r[2] for r in rows if r[1] == fam)
             print(f"  {fam:<18} {n:>4} tensors {p/1e9:>6.2f}B  -> {per_family[fam]}")
 
-    print(f"\nresident pool : {gib(res_b):>6.2f} GiB  (budget {a.vram:.1f}) {'' if gib(res_b) <= a.vram else '  OVER'}")
+    room = a.vram if detected != "qwen4" else a.vram
+    print(f"\nresident pool : {gib(res_b):>6.2f} GiB  (budget {room:.1f}) {'' if gib(res_b) <= room else '  OVER'}")
     print(f"streamed pool : {gib(stre_b):>6.2f} GiB  (budget {a.ram:.1f}) {'' if gib(stre_b) <= a.ram else '  OVER'}")
     total = gib(res_b + stre_b)
     print(f"total file    : {total:>6.2f} GiB")
