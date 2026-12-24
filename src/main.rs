@@ -6,6 +6,7 @@ mod disk_cache;
 mod gguf;
 mod gpu_ops;
 mod grammar;
+mod hwprofile;
 mod iq_tables;
 mod model;
 mod nemochonk;
@@ -113,7 +114,8 @@ OPTIONS:
   --reasoning-format <M> Reasoning extraction for `serve`: auto | none (default: auto)
   --max-tokens <N>      Tokens to generate (default: 128, chat: 512, serve: 2048)
   --ctx <N>             Max context / KV cache length (default: 2048)
-  --kv-quant <TYPE>     KV cache quantization for both K and V: f16 | q8_0 | q5_0 | q4_1 | q4_0 (default: f16)
+  --kv-quant <TYPE>     KV cache quantization for both K and V: f16 | q8_0 | q5_0 | q4_1 | q4_0
+                        (default: f16; q8_0 automatically on cards with <= 10 GB VRAM)
   --cache-type-k <TYPE> Override K cache quant (-ctk): f16 | q8_0 | q5_0 | q4_1 | q4_0
   --cache-type-v <TYPE> Override V cache quant (-ctv): f16 | q8_0 | q5_0 | q4_1 | q4_0
   --temp <F>            Sampling temperature (0.0 = greedy, default: 0.0)
@@ -130,7 +132,8 @@ OPTIONS:
   --xtc-probability <F> XTC exclusion probability (default: 0.0)
   --xtc-threshold <F>   XTC probability threshold (default: 0.10)
   --seed <N>            PRNG seed (default: 42)
-  --vram-mb <N>         Explicit VRAM budget in MiB (0 = auto)
+  --hw-info             Print the detected device profile and the derived memory plan, then exit
+  --vram-mb <N>         Explicit VRAM budget in MiB (0 = auto, scaled to the card)
   --ram-mb <N>          Explicit RAM expert cache budget in MiB (0 = auto)
   --threads <N>         CPU worker threads for RAM experts (0 = auto)
   --spec <MODE>         Speculative decoding: none | ngram | ngram-mod | ngram+mtp | draft | mtp | dflash2
@@ -174,6 +177,8 @@ struct CliArgs {
     chat: bool,
     max_tokens: usize,
     ctx: usize,
+    hw_info: bool,
+    kv_explicit: bool,
     kv_type_k: quant::KvQuant,
     kv_type_v: quant::KvQuant,
     temp: f32,
@@ -250,6 +255,8 @@ fn parse_args() -> Result<CliArgs, String> {
         chat: is_chat_cmd,
         max_tokens: if is_serve_cmd { 2048 } else if is_chat_cmd { 512 } else { 128 },
         ctx: 2048,
+        hw_info: false,
+        kv_explicit: false,
         kv_type_k: quant::KvQuant::F16,
         kv_type_v: quant::KvQuant::F16,
         temp: if is_chat_cmd || is_serve_cmd { 0.7 } else { 0.0 },
@@ -325,10 +332,11 @@ fn parse_args() -> Result<CliArgs, String> {
                 let q = quant::KvQuant::from_str(&next(i)?)?;
                 cli.kv_type_k = q;
                 cli.kv_type_v = q;
+                cli.kv_explicit = true;
                 i += 2;
             }
-            "--cache-type-k" | "-ctk" => { cli.kv_type_k = quant::KvQuant::from_str(&next(i)?)?; i += 2; }
-            "--cache-type-v" | "-ctv" => { cli.kv_type_v = quant::KvQuant::from_str(&next(i)?)?; i += 2; }
+            "--cache-type-k" | "-ctk" => { cli.kv_type_k = quant::KvQuant::from_str(&next(i)?)?; cli.kv_explicit = true; i += 2; }
+            "--cache-type-v" | "-ctv" => { cli.kv_type_v = quant::KvQuant::from_str(&next(i)?)?; cli.kv_explicit = true; i += 2; }
             "--temp" => { cli.temp = next(i)?.parse().map_err(|_| "bad --temp")?; temp_explicit = true; i += 2; }
             "--top-k" => { cli.top_k = next(i)?.parse().map_err(|_| "bad --top-k")?; i += 2; }
             "--top-p" => { cli.top_p = next(i)?.parse().map_err(|_| "bad --top-p")?; i += 2; }
@@ -343,6 +351,7 @@ fn parse_args() -> Result<CliArgs, String> {
             "--xtc-probability" => { cli.xtc_probability = next(i)?.parse().map_err(|_| "bad --xtc-probability")?; i += 2; }
             "--xtc-threshold" => { cli.xtc_threshold = next(i)?.parse().map_err(|_| "bad --xtc-threshold")?; i += 2; }
             "--seed" => { cli.seed = next(i)?.parse().map_err(|_| "bad --seed")?; i += 2; }
+            "--hw-info" => { cli.hw_info = true; i += 1; }
             "--vram-mb" => { cli.vram_mb = next(i)?.parse().map_err(|_| "bad --vram-mb")?; i += 2; }
             "--ram-mb" => { cli.ram_mb = next(i)?.parse().map_err(|_| "bad --ram-mb")?; i += 2; }
             "--threads" | "-t" => { cli.threads = next(i)?.parse().map_err(|_| "bad --threads")?; i += 2; }
@@ -392,7 +401,7 @@ fn parse_args() -> Result<CliArgs, String> {
         }
     }
 
-    if cli.model.is_empty() {
+    if cli.model.is_empty() && !cli.hw_info {
         return Err("Missing required --model <file.gguf>".into());
     }
     // Speculative decoding (MTP / DFlash2 / N-Gram) verifies greedy argmax drafts on GPU (16 B D2H vs 4 MB logits!).
@@ -441,6 +450,45 @@ fn auto_find_mtp(model_path: &std::path::Path, explicit: Option<&str>) -> Option
         }
     }
     None
+}
+
+fn print_hw_info(hw: &hwprofile::HwProfile) {
+    println!("device       : {}", hw.device);
+    println!("compute      : {} ({} SMs, {} MB L2)", hw.arch_name(), hw.sm_count, hw.l2_mb);
+    println!("blackwell    : {}", hw.is_blackwell());
+    println!("vram         : {} MB free / {} MB total", hw.vram_free_mb, hw.vram_total_mb);
+    println!(
+        "vram reserve : {} MB -> expert-cache budget {} MB",
+        hw.vram_headroom_mb(),
+        hw.vram_budget_mb()
+    );
+    println!("system ram   : {} MB avail / {} MB total", hw.ram_avail_mb, hw.ram_total_mb);
+    println!(
+        "ram reserve  : {} MB -> expert-cache budget {} MB",
+        hw.ram_reserve_mb(),
+        hw.ram_cache_mb()
+    );
+    println!("kv default   : {:?}", hw.default_kv_quant());
+}
+
+/// Fill unset memory knobs from the detected device, so a 16 GB RAM / 8 GB VRAM
+/// desktop lands on a plan that survives a live compositor instead of one sized to
+/// the brim. Anything passed on the command line wins.
+fn apply_hw_profile(cli: &mut CliArgs, hw: &hwprofile::HwProfile, kv_explicit: bool) {
+    if cli.vram_mb == 0 {
+        cli.vram_mb = hw.vram_budget_mb();
+    }
+    if cli.ram_mb == 0 {
+        cli.ram_mb = hw.ram_cache_mb();
+    }
+    if !kv_explicit {
+        let q = hw.default_kv_quant();
+        if q != cli.kv_type_k {
+            eprintln!("[hw] kv cache -> {q:?} (pass --kv-quant f16 to keep full precision)");
+        }
+        cli.kv_type_k = q;
+        cli.kv_type_v = q;
+    }
 }
 
 fn build_sampler_cfg(cli: &CliArgs) -> SamplerConfig {
@@ -586,7 +634,7 @@ fn cmd_tokenize(cli: &CliArgs) -> Result<(), String> {
 }
 
 fn run_main() -> Result<(), String> {
-    let cli = parse_args()?;
+    let mut cli = parse_args()?;
     if cli.cmd == "info" {
         return cmd_info(&cli.model);
     }
@@ -595,6 +643,14 @@ fn run_main() -> Result<(), String> {
     }
 
     let cuda = Arc::new(CudaContext::new(0)?);
+    let hw = hwprofile::HwProfile::detect(&cuda);
+    eprintln!("[hw] {}", hw.describe());
+    if cli.hw_info {
+        print_hw_info(&hw);
+        return Ok(());
+    }
+    let kv_explicit = cli.kv_explicit;
+    apply_hw_profile(&mut cli, &hw, kv_explicit);
     let kernels = Arc::new(GpuKernels::load(&cuda)?);
 
     let spec_mode = match cli.spec.as_str() {
