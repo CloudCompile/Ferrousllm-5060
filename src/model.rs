@@ -660,8 +660,12 @@ impl LlmModel {
             other => {
                 return Err(format!(
                     "Unsupported GGUF architecture '{}'. Supported architectures in FerrousLLM: \
-                     llama, qwen2, qwen3, qwen3moe, qwen35, qwen4exp, lfm2, lfm2moe, gpt-oss, gemma2, gemma3, phi3, deepseek2.",
-                    other
+                     llama, qwen2, qwen3, qwen3moe, qwen35, qwen4exp, lfm2, lfm2moe, gpt-oss, gemma2, gemma3, phi3, deepseek2.{}",
+                    other,
+                    match crate::techniques::known_unimplemented_arch(other) {
+                        Some(why) => format!("\nKnown but not implemented: {why}"),
+                        None => String::new(),
+                    }
                 ));
             }
         };
