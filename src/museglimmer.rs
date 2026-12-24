@@ -424,7 +424,9 @@ impl MuseGlimmerModel {
             self.mm(&l.wo, self.attn_out.ptr, self.attn_out_q8.ptr, self.tmp.ptr)?;
             self.dbg_sync(stream, "wo")?;
             self.kernels.rms_norm(&self.cuda, self.tmp.ptr, l.attn_post_norm.ptr, self.tmp.ptr, dim as i32, self.cfg.post_norm_eps, 1, stream)?;
+            self.dbg_sync(stream, "attn_post_norm")?;
             self.kernels.vec_add(&self.cuda, self.x.ptr, self.tmp.ptr, dim as i32, stream)?;
+            self.dbg_sync(stream, "attn_residual")?;
 
             // FFN
             self.kernels.rms_norm_and_q8_1(
@@ -442,7 +444,9 @@ impl MuseGlimmerModel {
             self.mm(&l.ffn_down, self.ffn_gate.ptr, self.ffn_q8.ptr, self.tmp.ptr)?;
             self.dbg_sync(stream, "ffn_down")?;
             self.kernels.rms_norm(&self.cuda, self.tmp.ptr, l.ffn_post_norm.ptr, self.tmp.ptr, dim as i32, self.cfg.post_norm_eps, 1, stream)?;
+            self.dbg_sync(stream, "ffn_post_norm")?;
             self.kernels.vec_add(&self.cuda, self.x.ptr, self.tmp.ptr, dim as i32, stream)?;
+            self.dbg_sync(stream, "ffn_residual")?;
 
             let _ = kv_dim;
         }
@@ -452,7 +456,9 @@ impl MuseGlimmerModel {
             &self.cuda, self.x.ptr, self.output_norm.ptr,
             self.x_norm.ptr, self.x_q8.ptr, dim as i32, eps, 1, stream,
         )?;
+        self.dbg_sync(stream, "output_norm")?;
         self.mm(&self.output, self.x_norm.ptr, self.x_q8.ptr, self.logits.ptr)?;
+        self.dbg_sync(stream, "lm_head")?;
         let v = self.cfg.vocab_size as i32;
         if (self.cfg.logit_scale - 1.0).abs() > 1e-6 {
             self.kernels.vec_scale(&self.cuda, self.logits.ptr, self.cfg.logit_scale, v, stream)?;
