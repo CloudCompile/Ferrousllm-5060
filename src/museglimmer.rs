@@ -584,6 +584,17 @@ impl MuseGlimmerModel {
             let t_step = Instant::now();
             let tok = {
                 let lg = self.logits_row_mut();
+                if std::env::var_os("FERROUS_MG_TOKENS").is_some() {
+                    let (mut bi, mut bv) = (0usize, f32::NEG_INFINITY);
+                    for (i, &v) in lg.iter().enumerate() {
+                        if v > bv {
+                            bv = v;
+                            bi = i;
+                        }
+                    }
+                    eprintln!("[mg-argmax] idx={} val={:.3} len={} nan={}", bi, bv, lg.len(),
+                        lg.iter().filter(|v| !v.is_finite()).count());
+                }
                 sampler.sample(lg, &hist)
             };
             out.push(tok);
