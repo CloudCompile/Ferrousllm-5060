@@ -1031,6 +1031,10 @@ fn run_main() -> Result<(), String> {
         };
         let sampler_cfg = build_sampler_cfg(&cli);
         match cli.cmd.as_str() {
+            "serve" => {
+                let scfg = build_server_config(&cli, sampler_cfg, spec_mode)?;
+                return server::run_server(server::ServeEngine::Qwen35(Box::new(q35)), scfg);
+            }
             "logits" => {
                 if prompt_tokens.is_empty() {
                     return Err("Empty prompt for logits subcommand".into());

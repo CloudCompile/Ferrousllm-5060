@@ -23,6 +23,7 @@ use crate::grammar::{JsonConstraint, parse_tool_calls};
 use crate::model::{LlmModel, ModelArch};
 use crate::nemochonk::NemoChonkModel;
 use crate::profiler::RunStats;
+use crate::qwen35::Qwen35Model;
 use crate::qwen4::Qwen4Model;
 use crate::sampler::{Sampler, SamplerConfig};
 use crate::spec::{SpecMode, generate_incremental_abortable};
@@ -63,6 +64,7 @@ pub struct ServerConfig {
 pub enum ServeEngine {
     NemoChonk(Box<NemoChonkModel>),
     Qwen4(Box<Qwen4Model>),
+    Qwen35(Box<Qwen35Model>),
     Generic {
         model: Box<LlmModel>,
         draft: Option<Box<LlmModel>>,
@@ -75,6 +77,7 @@ impl ServeEngine {
         match self {
             ServeEngine::NemoChonk(m) => &m.tokenizer,
             ServeEngine::Qwen4(m) => &m.tokenizer,
+            ServeEngine::Qwen35(m) => &m.tokenizer,
             ServeEngine::Generic { model, .. } => &model.tokenizer,
         }
     }
@@ -83,6 +86,7 @@ impl ServeEngine {
         match self {
             ServeEngine::NemoChonk(m) => m.max_seq,
             ServeEngine::Qwen4(m) => m.max_seq,
+            ServeEngine::Qwen35(m) => m.max_seq,
             ServeEngine::Generic { model, .. } => model.kv.max_seq,
         }
     }
@@ -95,6 +99,7 @@ impl ServeEngine {
         match self {
             ServeEngine::NemoChonk(m) => m.vision.is_some(),
             ServeEngine::Qwen4(m) => m.vision.is_some(),
+            ServeEngine::Qwen35(_) => false,
             ServeEngine::Generic { .. } => false,
         }
     }
@@ -121,6 +126,9 @@ impl ServeEngine {
                     return Err("This request contains images, but no vision projector (--mmproj) is loaded for NemoChonk. Place a Pixtral mmproj*.gguf next to the model or pass --mmproj <path>.".into());
                 };
                 build_multimodal_prompt(formatted, image_sources, &m.tokenizer, vis, max_ctx)
+            }
+            ServeEngine::Qwen35(_) => {
+                Err("Vision inputs are not supported on the Qwen3.5 text path.".into())
             }
             ServeEngine::Generic { .. } => {
                 Err("Vision inputs are currently supported for Qwen4 (qwen4exp) and NemoChonk (nemochonk) with an mmproj GGUF.".into())
@@ -149,6 +157,12 @@ impl ServeEngine {
             ServeEngine::Qwen4(m) => {
                 m.generate_incremental_mm(prompt, max_new_tokens, sampler, spec_mode, on_prefill, on_token)
             }
+            ServeEngine::Qwen35(_) => {
+                if prompt.has_images() {
+                    return Err("Vision inputs are not supported on the Qwen3.5 text path".into());
+                }
+                self.generate_incremental(&prompt.tokens, max_new_tokens, sampler, spec_mode, on_prefill, on_token)
+            }
             ServeEngine::Generic { .. } => {
                 if prompt.has_images() {
                     return Err("Vision inputs are not supported on generic engine".into());
@@ -167,7 +181,7 @@ impl ServeEngine {
         sampler: &mut Sampler,
         spec_mode: SpecMode,
         mut on_prefill: P,
-        on_token: F,
+        mut on_token: F,
     ) -> Result<(Vec<u32>, usize, RunStats), String>
     where
         P: FnMut(usize, usize, usize) -> bool,
@@ -179,6 +193,33 @@ impl ServeEngine {
             }
             ServeEngine::Qwen4(m) => {
                 m.generate_incremental(prompt_tokens, max_new_tokens, sampler, spec_mode, on_prefill, on_token)
+            }
+            ServeEngine::Qwen35(m) => {
+                if prompt_tokens.is_empty() {
+                    return Err("Prompt tokenized to 0 tokens".into());
+                }
+                if prompt_tokens.len() >= m.max_seq {
+                    return Err(format!(
+                        "Prompt length ({}) exceeds context limit ({})",
+                        prompt_tokens.len(),
+                        m.max_seq
+                    ));
+                }
+                if !on_prefill(0, prompt_tokens.len(), 0) {
+                    return Err("aborted during prefill".into());
+                }
+                let mut hist = Vec::new();
+                let (toks, stats) = m.generate_incremental(
+                    prompt_tokens,
+                    &mut hist,
+                    true,
+                    max_new_tokens,
+                    sampler,
+                    |tok, tkr| {
+                        on_token(tok, tkr);
+                    },
+                )?;
+                Ok((toks, 0, stats))
             }
             ServeEngine::Generic { model, draft, committed_tokens } => {
                 if prompt_tokens.is_empty() {
