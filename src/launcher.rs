@@ -1,7 +1,8 @@
-//! One-window launcher: serves a local page with a Start button and live run stats.
+//! One-window launcher: serves a local page with model download, a Run button and live stats.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 
@@ -15,15 +16,63 @@ struct State {
     prompt_tokens: usize,
     decode_tokens: usize,
     error: String,
+    dl_active: bool,
+    dl_file: String,
+    dl_got: u64,
+    dl_total: u64,
+    dl_error: String,
+    models: Vec<String>,
 }
 
 type Shared = Arc<Mutex<State>>;
 
+pub fn app_dir() -> PathBuf {
+    let base = std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
+    base.join(".ferrousllm")
+}
+
+pub fn models_dir() -> PathBuf {
+    app_dir().join("models")
+}
+
+fn token_path() -> PathBuf {
+    app_dir().join("token")
+}
+
+fn read_token() -> String {
+    std::fs::read_to_string(token_path()).unwrap_or_default().trim().to_string()
+}
+
+fn write_token(t: &str) {
+    let _ = std::fs::create_dir_all(app_dir());
+    let _ = std::fs::write(token_path(), t.trim());
+}
+
+fn scan_models() -> Vec<String> {
+    let mut out: Vec<String> = std::fs::read_dir(models_dir())
+        .map(|rd| {
+            rd.filter_map(|e| e.ok())
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .filter(|n| n.to_ascii_lowercase().ends_with(".gguf"))
+                .collect()
+        })
+        .unwrap_or_default();
+    out.sort();
+    out
+}
+
 pub fn run(default_model: &str, port: u16) -> Result<(), String> {
     let state: Shared = Arc::new(Mutex::new(State::default()));
+    if let Ok(mut st) = state.lock() {
+        st.models = scan_models();
+    }
     let listener = TcpListener::bind(("127.0.0.1", port))
         .map_err(|e| format!("launcher: cannot bind 127.0.0.1:{port}: {e}"))?;
     println!("[launcher] open http://127.0.0.1:{port} in a browser");
+    println!("[launcher] models live in {}", models_dir().display());
     for stream in listener.incoming() {
         match stream {
             Ok(s) => {
@@ -126,8 +175,9 @@ fn json_escape(s: &str) -> String {
 
 fn state_json(st: &State) -> String {
     let log: Vec<String> = st.log.iter().map(|l| format!("\"{}\"", json_escape(l))).collect();
+    let models: Vec<String> = st.models.iter().map(|m| format!("\"{}\"", json_escape(m))).collect();
     format!(
-        "{{\"running\":{},\"prefill_tps\":{:.3},\"decode_tps\":{:.3},\"prompt_tokens\":{},\"decode_tokens\":{},\"text\":\"{}\",\"error\":\"{}\",\"log\":[{}]}}",
+        "{{\"running\":{},\"prefill_tps\":{:.3},\"decode_tps\":{:.3},\"prompt_tokens\":{},\"decode_tokens\":{},\"text\":\"{}\",\"error\":\"{}\",\"log\":[{}],\"models\":[{}],\"dl_active\":{},\"dl_file\":\"{}\",\"dl_got\":{},\"dl_total\":{},\"dl_error\":\"{}\",\"dir\":\"{}\"}}",
         st.running,
         st.prefill_tps,
         st.decode_tps,
@@ -135,7 +185,14 @@ fn state_json(st: &State) -> String {
         st.decode_tokens,
         json_escape(&st.text),
         json_escape(&st.error),
-        log.join(",")
+        log.join(","),
+        models.join(","),
+        st.dl_active,
+        json_escape(&st.dl_file),
+        st.dl_got,
+        st.dl_total,
+        json_escape(&st.dl_error),
+        json_escape(&models_dir().display().to_string()),
     )
 }
 
@@ -163,7 +220,11 @@ fn handle(mut stream: TcpStream, state: Shared, default_model: &str) -> Result<(
     let path = target.split('?').next().unwrap_or("/");
     match (method.as_str(), path) {
         ("GET", "/") => {
-            let m = default_model.replace('"', "&quot;").replace('<', "&lt;");
+            let first = {
+                let st = state.lock().map_err(|e| e.to_string())?;
+                st.models.first().cloned().unwrap_or_else(|| default_model.to_string())
+            };
+            let m = first.replace('"', "&quot;").replace('<', "&lt;");
             let page = PAGE.replace("id=\"model\" value=\"\"", &format!("id=\"model\" value=\"{m}\""));
             reply(&mut stream, "text/html; charset=utf-8", &page)
         }
@@ -187,6 +248,24 @@ fn handle(mut stream: TcpStream, state: Shared, default_model: &str) -> Result<(
         ("POST", "/stop") => {
             if let Ok(mut st) = state.lock() {
                 st.running = false;
+            }
+            reply(&mut stream, "application/json", "{\"ok\":true}");
+        }
+        ("POST", "/download") => {
+            let repo = form_get(&body, "repo").unwrap_or_default();
+            let file = form_get(&body, "file").unwrap_or_default();
+            let token = form_get(&body, "token").unwrap_or_default();
+            if !token.trim().is_empty() {
+                write_token(&token);
+            }
+            match spawn_download(&state, &repo, &file, &token) {
+                Ok(()) => reply(&mut stream, "application/json", "{\"ok\":true}"),
+                Err(e) => reply(&mut stream, "application/json", &format!("{{\"ok\":false,\"error\":\"{}\"}}", json_escape(&e))),
+            }
+        }
+        ("POST", "/refresh") => {
+            if let Ok(mut st) = state.lock() {
+                st.models = scan_models();
             }
             reply(&mut stream, "application/json", "{\"ok\":true}");
         }
@@ -277,6 +356,112 @@ fn spawn_run(state: &Shared, model: &str, prompt: &str, max: &str, ctx: &str, te
     Ok(())
 }
 
+fn hf_url(repo: &str, file: &str) -> String {
+    format!("https://huggingface.co/{}/resolve/main/{}", repo.trim().trim_matches('/'), file.trim())
+}
+
+fn probe_size(url: &str, token: &str) -> u64 {
+    let mut cmd = Command::new("curl");
+    cmd.arg("-sIL").arg("--max-time").arg("30");
+    if !token.is_empty() {
+        cmd.arg("-H").arg(format!("Authorization: Bearer {token}"));
+    }
+    cmd.arg(url);
+    let Ok(out) = cmd.output() else { return 0 };
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut total = 0u64;
+    for line in text.lines() {
+        let l = line.to_ascii_lowercase();
+        if let Some(v) = l.strip_prefix("content-length:") {
+            total = v.trim().parse().unwrap_or(total);
+        }
+    }
+    total
+}
+
+fn spawn_download(state: &Shared, repo: &str, file: &str, token: &str) -> Result<(), String> {
+    if repo.trim().is_empty() || file.trim().is_empty() {
+        return Err("repo and file are required".into());
+    }
+    {
+        let mut st = state.lock().map_err(|e| e.to_string())?;
+        if st.dl_active {
+            return Err("a download is already running".into());
+        }
+        st.dl_active = true;
+        st.dl_file = file.to_string();
+        st.dl_got = 0;
+        st.dl_total = 0;
+        st.dl_error.clear();
+    }
+    let dir = models_dir();
+    std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+    let dest = dir.join(file);
+    let tmp = dir.join(format!("{file}.part"));
+    if dest.exists() {
+        if let Ok(mut st) = state.lock() {
+            st.dl_active = false;
+            st.dl_error = "already downloaded".into();
+            st.models = scan_models();
+        }
+        return Err("already downloaded".into());
+    }
+    let url = hf_url(repo, file);
+    let total = probe_size(&url, token);
+    if let Ok(mut st) = state.lock() {
+        st.dl_total = total;
+    }
+
+    let mut cmd = Command::new("curl");
+    cmd.arg("-L").arg("-f").arg("--retry").arg("3").arg("-o").arg(&tmp);
+    if !token.trim().is_empty() {
+        cmd.arg("-H").arg(format!("Authorization: Bearer {}", token.trim()));
+    }
+    cmd.arg(&url).stdout(Stdio::null()).stderr(Stdio::null());
+    let mut child = cmd.spawn().map_err(|e| {
+        if let Ok(mut st) = state.lock() {
+            st.dl_active = false;
+            st.dl_error = format!("cannot run curl: {e}");
+        }
+        format!("cannot run curl: {e}")
+    })?;
+
+    let st = Arc::clone(state);
+    std::thread::spawn(move || {
+        loop {
+            let got = std::fs::metadata(&tmp).map(|m| m.len()).unwrap_or(0);
+            if let Ok(mut s) = st.lock() {
+                s.dl_got = got;
+            }
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    let ok = status.success();
+                    if ok {
+                        let _ = std::fs::rename(&tmp, &dest);
+                    }
+                    if let Ok(mut s) = st.lock() {
+                        s.dl_active = false;
+                        if !ok {
+                            s.dl_error = format!("download failed ({status})");
+                        }
+                        s.models = scan_models();
+                    }
+                    break;
+                }
+                Ok(None) => std::thread::sleep(std::time::Duration::from_millis(500)),
+                Err(e) => {
+                    if let Ok(mut s) = st.lock() {
+                        s.dl_active = false;
+                        s.dl_error = format!("wait failed: {e}");
+                    }
+                    break;
+                }
+            }
+        }
+    });
+    Ok(())
+}
+
 const PAGE: &str = r##"<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><title>Ferrous LLM</title>
 <style>
@@ -287,9 +472,10 @@ body{margin:0;background:#0d1117;color:#e6edf3;font:14px/1.5 ui-sans-serif,syste
 h1{font-size:20px;margin:0 0 18px;font-weight:600;letter-spacing:.2px}
 .card{background:#161b22;border:1px solid #30363d;border-radius:12px;padding:16px;margin-bottom:14px}
 label{display:block;font-size:12px;color:#8b949e;margin:10px 0 4px;text-transform:uppercase;letter-spacing:.6px}
-input,textarea{width:100%;background:#0d1117;border:1px solid #30363d;border-radius:8px;color:#e6edf3;padding:9px 11px;font:inherit}
+input,textarea,select{width:100%;background:#0d1117;border:1px solid #30363d;border-radius:8px;color:#e6edf3;padding:9px 11px;font:inherit}
 textarea{min-height:70px;resize:vertical}
 .row{display:grid;grid-template-columns:repeat(3,1fr);gap:12px}
+.row2{display:grid;grid-template-columns:1.4fr 1.6fr 1fr;gap:12px}
 button{background:#238636;border:none;border-radius:8px;color:#fff;font-weight:600;font-size:15px;padding:12px 22px;cursor:pointer}
 button.ghost{background:#21262d;border:1px solid #30363d;color:#e6edf3;font-weight:500;padding:8px 14px;font-size:13px}
 button:disabled{opacity:.5;cursor:default}
@@ -302,6 +488,9 @@ button:disabled{opacity:.5;cursor:default}
 .dot{width:8px;height:8px;border-radius:50%;background:#3fb950;display:inline-block;margin-right:7px}
 .dot.idle{background:#484f58}
 pre.log{margin:0;max-height:180px;overflow:auto;font:12px/1.5 ui-monospace,Menlo,monospace;color:#8b949e;white-space:pre-wrap}
+.bar{height:8px;background:#0d1117;border:1px solid #30363d;border-radius:6px;overflow:hidden;margin-top:14px}
+.bar > div{height:100%;width:0;background:#2f81f7;transition:width .3s}
+.hint{color:#8b949e;font-size:13px}
 </style></head><body><div class="wrap">
 <h1><span id="dot" class="dot idle"></span>Ferrous LLM</h1>
 <div class="tiles">
@@ -309,6 +498,22 @@ pre.log{margin:0;max-height:180px;overflow:auto;font:12px/1.5 ui-monospace,Menlo
   <div class="tile"><div class="v" id="dc">0.00</div><div class="k">Decode tok/s</div></div>
   <div class="tile"><div class="v" id="pt">0</div><div class="k">Prompt tokens</div></div>
   <div class="tile"><div class="v" id="dt">0</div><div class="k">Decoded tokens</div></div>
+</div>
+<div class="card">
+  <label for="local">Installed models</label>
+  <select id="local"><option value="">— nothing installed yet —</option></select>
+  <div class="hint" id="dir"></div>
+  <label for="repo">Download from Hugging Face — repo</label>
+  <div class="row2">
+    <input id="repo" value="AtomicChat/Muse-Glimmer-1.5-30B-Uncensored-GGUF">
+    <input id="file" value="Muse-Glimmer-1.5-30B-Uncensored-IQ4_XS.gguf">
+    <input id="token" type="password" placeholder="HF token (optional)">
+  </div>
+  <div class="actions">
+    <button id="dl">Download model</button>
+    <span class="hint" id="dlhint"></span>
+  </div>
+  <div class="bar"><div id="barf"></div></div>
 </div>
 <div class="card">
   <label for="model">Model (GGUF path)</label>
@@ -323,7 +528,7 @@ pre.log{margin:0;max-height:180px;overflow:auto;font:12px/1.5 ui-monospace,Menlo
   <div class="actions">
     <button id="go">Run</button>
     <button id="stop" class="ghost">Stop</button>
-    <span id="hint" style="color:#8b949e;font-size:13px"></span>
+    <span id="hint" class="hint"></span>
   </div>
 </div>
 <div class="card"><label>Output</label><div id="out" class="out"></div></div>
@@ -331,7 +536,28 @@ pre.log{margin:0;max-height:180px;overflow:auto;font:12px/1.5 ui-monospace,Menlo
 </div>
 <script>
 const $ = (id) => document.getElementById(id);
-let poll;
+const mb = (n) => (n / 1048576).toFixed(0) + ' MB';
+let sel = '';
+function fillModels(list, dir){
+  const s = $('local');
+  const cur = s.value;
+  s.innerHTML = '';
+  const none = document.createElement('option');
+  none.value = ''; none.textContent = list.length ? '— pick a model —' : '— nothing installed yet —';
+  s.appendChild(none);
+  for (const m of list) {
+    const o = document.createElement('option');
+    o.value = m; o.textContent = m;
+    s.appendChild(o);
+  }
+  if (cur) s.value = cur;
+  if (list.length) {
+    const pick = s.value && list.includes(s.value) ? s.value : list[0];
+    s.value = pick;
+    const cur = $('model').value;
+    if (!cur || !cur.endsWith(pick)) $('model').value = dir.replace(/\/$/, '') + '/' + pick;
+  }
+}
 async function tick(){
   try{
     const s = await (await fetch('/state')).json();
@@ -344,8 +570,29 @@ async function tick(){
     $('dot').className = 'dot' + (s.running ? '' : ' idle');
     $('go').disabled = s.running;
     $('hint').textContent = s.running ? 'running…' : (s.error || '');
+    $('dir').textContent = 'folder: ' + s.dir;
+    const key = s.models.join('|');
+    if (key !== sel) { sel = key; $('local').dataset.dir = s.dir; fillModels(s.models, s.dir); }
+    $('dl').disabled = s.dl_active;
+    if (s.dl_active) {
+      const pct = s.dl_total ? (100 * s.dl_got / s.dl_total) : 0;
+      $('barf').style.width = pct.toFixed(1) + '%';
+      $('dlhint').textContent = 'downloading ' + s.dl_file + ' — ' + mb(s.dl_got) + (s.dl_total ? ' / ' + mb(s.dl_total) + ' (' + pct.toFixed(1) + '%)' : '');
+    } else {
+      $('barf').style.width = s.dl_got && s.dl_total ? (100 * s.dl_got / s.dl_total).toFixed(1) + '%' : '0%';
+      $('dlhint').textContent = s.dl_error || '';
+    }
   }catch(e){}
 }
+$('local').onchange = (e) => {
+  const dir = $('local').dataset.dir || '';
+  if (e.target.value) $('model').value = dir.replace(/\/$/, '') + '/' + e.target.value;
+};
+$('dl').onclick = async () => {
+  const body = new URLSearchParams({ repo: $('repo').value, file: $('file').value, token: $('token').value });
+  const r = await (await fetch('/download', {method:'POST', body})).json();
+  if (!r.ok) $('dlhint').textContent = r.error || 'failed';
+};
 $('go').onclick = async () => {
   const body = new URLSearchParams({
     model: $('model').value, prompt: $('prompt').value,
