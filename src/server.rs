@@ -1580,6 +1580,31 @@ fn handle_chat_completions(
         .and_then(|v| v.as_array())
         .map(|a| !a.is_empty())
         .unwrap_or(false);
+    // Put the tool schemas into the system turn so the model can see them; without
+    // this the template never mentions the tools and the model answers in prose.
+    if has_tools {
+        if let Some(arr) = req_json.get("tools").and_then(|v| v.as_array()) {
+            let mut block = String::from(
+                "# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>",
+            );
+            for t in arr {
+                block.push('\n');
+                block.push_str(&t.to_json_string());
+            }
+            block.push_str(
+                "\n</tools>\n\nFor each function call, return a json object with function name and arguments within <tool_call></tool_call> XML tags:\n<tool_call>\n{\"name\": <function-name>, \"arguments\": <args-json-object>}\n</tool_call>",
+            );
+            if messages.first().map(|m| m.role == "system").unwrap_or(false) {
+                let c = format!("{}\n\n{}", messages[0].content, block);
+                messages[0].content = c;
+            } else {
+                messages.insert(
+                    0,
+                    ChatMessage { role: "system".to_string(), content: block, reasoning_content: None },
+                );
+            }
+        }
+    }
     let _json_constraint = parse_response_format_constraint(&req_json);
     let req_reasoning_budget = req_json
         .get("reasoning_budget")
