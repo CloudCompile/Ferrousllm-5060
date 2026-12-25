@@ -40,6 +40,18 @@ other path; the implementation lives in `src/museglimmer.rs`.
 
 ## Desktop launcher
 
+Install once (Windows, needs Rust + the VS Build Tools linker once):
+
+```
+winget install Rustlang.Rustup        # then reopen the terminal
+git clone -b feat/muse-glimmer https://github.com/CloudCompile/Ferrousllm-5060
+cd Ferrousllm-5060 && cargo build --release
+```
+
+Then double-click `target\release\lumiserve-llm.exe`… the launcher browser opens when
+you run `lumiserve-llm.exe launcher`; make a shortcut to that command for a
+double-click app.
+
 ```
 lumiserve-llm launcher            # opens http://127.0.0.1:7860 in the default browser
 ```
