@@ -515,8 +515,8 @@ pre.log{margin:0;max-height:180px;overflow:auto;font:12px/1.5 ui-monospace,Menlo
   <div class="hint" id="dir"></div>
   <label for="repo">Download from Hugging Face — repo</label>
   <div class="row2">
-    <input id="repo" value="AtomicChat/Muse-Glimmer-1.5-30B-Uncensored-GGUF">
-    <input id="file" value="Muse-Glimmer-1.5-30B-Uncensored-IQ4_XS.gguf">
+    <input id="repo" value="mradermacher/DeepSeek-V4-Pro-Qwen3.5-9B-UNCENSORED-heretic-GGUF">
+    <input id="file" value="DeepSeek-V4-Pro-Qwen3.5-9B-UNCENSORED-heretic.Q4_K_M.gguf">
     <input id="token" type="password" placeholder="HF token (optional)">
   </div>
   <div class="actions">
