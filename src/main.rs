@@ -8,6 +8,7 @@ mod gpu_ops;
 mod grammar;
 mod hwprofile;
 mod iq_tables;
+mod launcher;
 mod model;
 mod nemochonk;
 mod profiler;
@@ -685,6 +686,9 @@ fn run_main() -> Result<(), String> {
     }
     if cli.cmd == "tokenize" {
         return cmd_tokenize(&cli);
+    }
+    if cli.cmd == "launcher" {
+        return launcher::run(&cli.model, 7860);
     }
     tech.report();
     tech.apply();
