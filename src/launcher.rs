@@ -73,6 +73,7 @@ pub fn run(default_model: &str, port: u16) -> Result<(), String> {
         .map_err(|e| format!("launcher: cannot bind 127.0.0.1:{port}: {e}"))?;
     println!("[launcher] open http://127.0.0.1:{port} in a browser");
     println!("[launcher] models live in {}", models_dir().display());
+    open_browser(&format!("http://127.0.0.1:{port}/"));
     for stream in listener.incoming() {
         match stream {
             Ok(s) => {
@@ -86,6 +87,15 @@ pub fn run(default_model: &str, port: u16) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+fn open_browser(url: &str) {
+    #[cfg(target_os = "windows")]
+    let _ = Command::new("cmd").args(["/C", "start", "", url]).spawn();
+    #[cfg(target_os = "macos")]
+    let _ = Command::new("open").arg(url).spawn();
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let _ = Command::new("xdg-open").arg(url).spawn();
 }
 
 fn read_request(stream: &mut TcpStream) -> Result<(String, String, String), String> {

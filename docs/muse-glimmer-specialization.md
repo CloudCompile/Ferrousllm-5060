@@ -38,6 +38,26 @@ cargo build --release
 `src/main.rs` dispatches on the `muse-glimmer` general.architecture key before any
 other path; the implementation lives in `src/museglimmer.rs`.
 
+## Desktop launcher
+
+```
+lumiserve-llm launcher            # opens http://127.0.0.1:7860 in the default browser
+```
+
+The page is one screen: model library, prefilled prompt, Run button, and live
+prefill / decode tok/s tiles plus the raw engine log. Models live in
+`%USERPROFILE%\.ferrousllm\models` (or `~/.ferrousllm/models`) and are picked up
+automatically.
+
+The same page installs models: type a Hugging Face repo and file (defaults point at
+`AtomicChat/Muse-Glimmer-1.5-30B-Uncensored-GGUF` /
+`Muse-Glimmer-1.5-30B-Uncensored-IQ4_XS.gguf`), paste an HF token into the password
+field for faster authenticated downloads (it is written to
+`~/.ferrousllm/token` and reused), press Download and watch the progress bar. The
+download shells out to `curl`, which ships with Windows 10+; the file lands as
+`<name>.part` and is renamed when complete, so a half download never shows up as a
+model.
+
 ## Graph layout (per layer, batch 1)
 
 ```
