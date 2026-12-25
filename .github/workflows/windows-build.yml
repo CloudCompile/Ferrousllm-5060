@@ -1,0 +1,42 @@
+name: windows-build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Stage NVRTC for build.rs
+        shell: pwsh
+        run: |
+          pip install nvidia-cuda-nvrtc-cu12
+          $site = python -c "import site; print(site.getsitepackages()[0])"
+          $dll = Get-ChildItem $site -Recurse -Filter 'nvrtc64_*.dll' | Where-Object { $_.Name -notmatch 'alt' } | Select-Object -First 1
+          if (-not $dll) { throw 'nvrtc64_*.dll not found in the pip package' }
+          New-Item -ItemType Directory -Force -Path .toolchain/cuda12/bin | Out-Null
+          Copy-Item $dll.FullName .toolchain/cuda12/bin/
+          Get-ChildItem .toolchain/cuda12/bin | Format-Table Name, Length
+
+      - name: Build
+        run: cargo build --release
+        env:
+          LUMISERVE_CUDA_ARCH: sm_120
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lumiserve-llm-windows
+          path: target/release/lumiserve-llm.exe
+          if-no-files-found: error
