@@ -48,9 +48,9 @@ git clone -b feat/muse-glimmer https://github.com/CloudCompile/Ferrousllm-5060
 cd Ferrousllm-5060 && cargo build --release
 ```
 
-Then double-click `target\release\lumiserve-llm.exe`… the launcher browser opens when
-you run `lumiserve-llm.exe launcher`; make a shortcut to that command for a
-double-click app.
+Run `target\release\lumiserve-llm.exe launcher` once — it prints its model folder and
+opens the browser. Make a desktop shortcut to that command (Arguments: `launcher`)
+and it behaves like an installed app.
 
 ```
 lumiserve-llm launcher            # opens http://127.0.0.1:7860 in the default browser
