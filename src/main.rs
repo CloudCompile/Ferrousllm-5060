@@ -233,6 +233,7 @@ struct CliArgs {
     host: String,
     port: u16,
     alias: Option<String>,
+    api_key: Option<String>,
     reasoning_format: server::ReasoningFormat,
 }
 
@@ -313,6 +314,7 @@ fn parse_args() -> Result<CliArgs, String> {
         host: "127.0.0.1".to_string(),
         port: 8080,
         alias: None,
+        api_key: None,
         reasoning_format: server::ReasoningFormat::Auto,
     };
 
@@ -399,6 +401,7 @@ fn parse_args() -> Result<CliArgs, String> {
             "--host" => { cli.host = next(i)?; i += 2; }
             "--port" => { cli.port = next(i)?.parse().map_err(|_| "bad --port")?; i += 2; }
             "--alias" | "-a" => { cli.alias = Some(next(i)?); i += 2; }
+            "--api-key" => { cli.api_key = Some(next(i)?); i += 2; }
             "--reasoning-format" => {
                 let v = next(i)?;
                 cli.reasoning_format = match v.to_ascii_lowercase().as_str() {
@@ -566,6 +569,7 @@ fn build_server_config(cli: &CliArgs, sampler_cfg: SamplerConfig, spec_mode: Spe
         host: cli.host.clone(),
         port: cli.port,
         model_id: cli.alias.clone().filter(|s| !s.is_empty()).unwrap_or_else(|| derive_model_id(&cli.model)),
+        api_key: cli.api_key.clone().filter(|s| !s.is_empty()),
         model_path: cli.model.clone(),
         default_max_tokens: cli.max_tokens,
         default_sampler: sampler_cfg,
