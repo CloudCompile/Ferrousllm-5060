@@ -27,7 +27,7 @@ jobs:
           $dll = Get-ChildItem $site -Recurse -Filter 'nvrtc64_*.dll' | Where-Object { $_.Name -notmatch 'alt' } | Select-Object -First 1
           if (-not $dll) { throw 'nvrtc64_*.dll not found in the pip package' }
           New-Item -ItemType Directory -Force -Path .toolchain/cuda12/bin | Out-Null
-          Copy-Item $dll.FullName .toolchain/cuda12/bin/
+          Copy-Item (Join-Path $dll.DirectoryName '*.dll') .toolchain/cuda12/bin/
           Get-ChildItem .toolchain/cuda12/bin | Format-Table Name, Length
 
       - name: Build
