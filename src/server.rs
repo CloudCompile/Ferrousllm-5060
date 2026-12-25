@@ -59,6 +59,8 @@ pub struct ServerConfig {
     pub cache_disk: Option<DiskPromptCache>,
     pub ctx_checkpoints: usize,
     pub checkpoint_min_step: usize,
+    /// When set, every route except /health requires an Authorization: Bearer key.
+    pub api_key: Option<String>,
 }
 
 pub enum ServeEngine {
@@ -871,6 +873,7 @@ struct HttpRequest {
     method: String,
     path: String,
     body: Vec<u8>,
+    auth: Option<String>,
 }
 
 const MAX_HEADER_BYTES: usize = 64 * 1024;
@@ -957,7 +960,8 @@ fn read_http_request(stream: &mut TcpStream) -> Result<Option<HttpRequest>, Stri
         reader.read_exact(&mut body).map_err(|e| format!("read body: {e}"))?;
     }
 
-    Ok(Some(HttpRequest { method, path, body }))
+    let auth = headers.get("authorization").cloned();
+    Ok(Some(HttpRequest { method, path, body, auth }))
 }
 
 fn cors_headers() -> &'static str {
@@ -2271,6 +2275,21 @@ pub fn run_server(mut engine: ServeEngine, cfg: ServerConfig) -> Result<(), Stri
             continue;
         }
 
+        if let Some(ref key) = cfg.api_key {
+            let ok = req
+                .auth
+                .as_deref()
+                .map(|h| {
+                    let h = h.trim();
+                    let token = h.strip_prefix("Bearer ").or_else(|| h.strip_prefix("bearer ")).unwrap_or(h);
+                    token.trim() == key.as_str()
+                })
+                .unwrap_or(false);
+            if !ok && req.path != "/health" && req.path != "/v1/health" {
+                write_error(&mut stream, 401, "Unauthorized", "Invalid or missing API key", "invalid_request_error");
+                continue;
+            }
+        }
         match (req.method.as_str(), req.path.as_str()) {
             ("GET", "/health") | ("GET", "/v1/health") => {
                 write_json_response(&mut stream, 200, "OK", "{\"status\":\"ok\"}");
