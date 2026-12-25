@@ -679,6 +679,10 @@ fn cmd_tokenize(cli: &CliArgs) -> Result<(), String> {
 }
 
 fn run_main() -> Result<(), String> {
+    // Double-clicking the exe passes no arguments: open the launcher page.
+    if std::env::args().len() < 2 {
+        return launcher::run("", 7860);
+    }
     let mut cli = parse_args()?;
     let tech = techniques::Techniques::parse(&cli.enable)?;
     if cli.cmd == "info" {
